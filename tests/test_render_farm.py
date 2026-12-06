@@ -1,0 +1,172 @@
+import importlib.machinery
+import importlib.util
+import json
+import os
+import pathlib
+import tempfile
+import unittest
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+SCRIPT_PATH = REPO_ROOT / "render-farm"
+
+loader = importlib.machinery.SourceFileLoader("render_farm_mod", str(SCRIPT_PATH))
+spec = importlib.util.spec_from_loader("render_farm_mod", loader)
+rf = importlib.util.module_from_spec(spec)
+loader.exec_module(rf)
+
+
+class TestValidatorsAndHelpers(unittest.TestCase):
+    def test_validate_safe_name(self):
+        self.assertEqual(rf.validate_safe_name("worker", "host"), "worker")
+        self.assertEqual(rf.validate_safe_name("mac-mini_01.local", "host"), "mac-mini_01.local")
+        for bad in ("", "-oProxyCommand=id", "../evil", "a b", "host;id", ".hidden"):
+            with self.assertRaises(ValueError):
+                rf.validate_safe_name(bad, "host")
+
+    def test_validate_safe_relpath(self):
+        self.assertEqual(rf.validate_safe_relpath("out/sub/file.mp4", "p"), "out/sub/file.mp4")
+        for bad in ("", "/etc/passwd", "../.ssh", "out/../../x", "out;id", "out name"):
+            with self.assertRaises(ValueError):
+                rf.validate_safe_relpath(bad, "p")
+
+    def test_normalize_pattern(self):
+        self.assertEqual(rf.normalize_pattern("f_{frame:04d}.{ext}", "png").format(frame=7), "f_0007.png")
+        self.assertEqual(rf.normalize_pattern("shot_###.{ext}", "exr").format(frame=42), "shot_042.exr")
+        for bad in ("../f_{frame:04d}.png", "sub/f_{frame:04d}.png", "no_placeholder.png", ".hidden_{frame:04d}.png"):
+            with self.assertRaises(ValueError):
+                rf.normalize_pattern(bad, "png")
+
+    def test_parse_frames_spec(self):
+        self.assertEqual(rf.parse_frames_spec(1, 5, 1, None, None), [1, 2, 3, 4, 5])
+        self.assertEqual(rf.parse_frames_spec(0, 10, 3, None, None), [0, 3, 6, 9])
+        self.assertEqual(rf.parse_frames_spec(None, None, 1, 42, None), [42])
+        self.assertEqual(rf.parse_frames_spec(None, None, 1, None, "1,5-7,10"), [1, 5, 6, 7, 10])
+        with self.assertRaises(ValueError):
+            rf.parse_frames_spec(10, 5, 1, None, None)
+        with self.assertRaises(ValueError):
+            rf.parse_frames_spec(0, 5, 0, None, None)
+
+    def test_strict_json_rejects_nonfinite(self):
+        self.assertEqual(rf.loads_strict('{"a": 1.5}'), {"a": 1.5})
+        for bad in ('{"a": NaN}', '{"a": Infinity}', '{"a": -Infinity}'):
+            with self.assertRaises(ValueError):
+                rf.loads_strict(bad)
+
+    def test_strip_ansi(self):
+        self.assertEqual(rf.strip_ansi("\x1b[31mhello\x1b[0m \x1b]52;c;abc\x07world"), "hello world")
+
+    def test_validate_image_magic(self):
+        self.assertTrue(rf.validate_image_magic(b"\x89PNG\r\n\x1a\nrest", "png"))
+        self.assertFalse(rf.validate_image_magic(b"not a png", "png"))
+        self.assertTrue(rf.validate_image_magic(b"\xff\xd8\xff\xe0rest", "jpg"))
+        self.assertTrue(rf.validate_image_magic(b"\x76\x2f\x31\x01rest", "exr"))
+        self.assertTrue(rf.validate_image_magic(b"RIFF1234WEBPrest", "webp"))
+
+
+class TestSafeStagingPull(unittest.TestCase):
+    def test_rejects_symlink_and_fifo(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            staging = td_p / "stage"
+            dest = td_p / "dest"
+            staging.mkdir()
+            (staging / "good.txt").write_bytes(b"hello")
+            os.symlink("/etc/passwd", staging / "bad_link")
+            with self.assertRaises(RuntimeError):
+                rf.promote_staged_files(staging, dest)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            staging = td_p / "stage"
+            dest = td_p / "dest"
+            staging.mkdir()
+            os.mkfifo(staging / "pipe")
+            with self.assertRaises(RuntimeError):
+                rf.promote_staged_files(staging, dest)
+
+    def test_promotes_regular_files_cleanly(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            staging = td_p / "stage"
+            dest = td_p / "dest"
+            (staging / "sub").mkdir(parents=True)
+            (staging / "sub" / "ok.mp4").write_bytes(b"12345")
+            n, b = rf.promote_staged_files(staging, dest)
+            self.assertEqual((n, b), (1, 5))
+            self.assertEqual((dest / "sub" / "ok.mp4").read_bytes(), b"12345")
+
+
+class TestQueueStateAndCtl(unittest.TestCase):
+    def _make_state(self, outdir: pathlib.Path, frames=None, **kw):
+        defaults = dict(
+            job_id="test-job",
+            job_name="test-job",
+            scene_name="demo.blend",
+            frames=frames if frames is not None else [1, 2, 3, 4],
+            outdir=outdir,
+            pattern="f_{frame:04d}.png",
+            ext="png",
+            lease_timeout=60.0,
+            max_retries=2,
+            overwrite=False,
+            local_paused=False,
+            local_delay_s=0.0,
+            local_share=1.0,
+            local_chunk=1,
+            remote_chunk=1,
+        )
+        defaults.update(kw)
+        return rf.QueueState(**defaults)
+
+    def test_lease_ownership_and_magic_validation(self):
+        with tempfile.TemporaryDirectory() as td:
+            out = pathlib.Path(td)
+            st = self._make_state(out)
+            r_job = st.lease("remote")
+            self.assertEqual(r_job["frames"], [1])
+            l_job = st.lease("local")
+            self.assertEqual(l_job["frames"], [4])
+
+            # Remote cannot overwrite local's leased frame 4
+            ok, _ = st.accept_remote_frame(4, "remote", 0.5, b"\x89PNG\r\n\x1a\nDATA", 1024)
+            self.assertFalse(ok)
+
+            # Bad magic bytes rejected on remote's own leased frame 1
+            ok, _ = st.accept_remote_frame(1, "remote", 0.5, b"NOT_PNG", 1024)
+            self.assertFalse(ok)
+
+            # Valid PNG accepted
+            ok, _ = st.accept_remote_frame(1, "remote", 0.5, b"\x89PNG\r\n\x1a\nDATA", 1024)
+            self.assertTrue(ok)
+            self.assertEqual((out / "f_0001.png").read_bytes(), b"\x89PNG\r\n\x1a\nDATA")
+
+    def test_max_retries_moves_to_failed(self):
+        with tempfile.TemporaryDirectory() as td:
+            st = self._make_state(pathlib.Path(td), frames=[1], max_retries=2)
+            self.assertEqual(st.lease("remote")["frames"], [1])
+            st.release_frames([1], "remote", reason="boom")
+            self.assertEqual(st.lease("remote")["frames"], [1])
+            st.release_frames([1], "remote", reason="boom")
+            self.assertTrue(st.is_finished())
+            self.assertEqual(st.status_dict()["failed"], 1)
+
+    def test_unix_ctl_server_roundtrip(self):
+        with tempfile.TemporaryDirectory() as td:
+            out = pathlib.Path(td)
+            sock = out / "job.sock"
+            st = self._make_state(out)
+            srv = rf.UnixCtlServer(sock, lambda req: st.update_config(req["data"]) if req.get("cmd") == "config" else st.status_dict())
+            srv.start()
+            try:
+                mode = os.stat(sock).st_mode & 0o777
+                self.assertEqual(mode, 0o600)
+                resp = rf.ctl_unix_rpc(sock, {"cmd": "config", "data": {"local_paused": True}})
+                self.assertTrue(resp["ok"])
+                self.assertTrue(resp["controls"]["local_paused"])
+            finally:
+                srv.stop()
+            self.assertFalse(sock.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
