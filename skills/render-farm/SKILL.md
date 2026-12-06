@@ -1,6 +1,6 @@
 ---
 name: render-farm
-description: Set up or use `render-farm` to offload and dynamically split heavy Blender (.blend or .py), FFmpeg, Python, or CLI compute jobs to a remote worker Mac over strictly one-directional outbound SSH. Use when setting up a second Mac as a secure worker, rendering Blender animations/stills, offloading heavy FFmpeg/shader/audio pipelines, or live-shifting load mid-render ("offload more to worker", "throttle local", "check render status").
+description: Set up or use `render-farm` to offload and dynamically split heavy Blender (.blend or .py), FFmpeg, Python, or CLI compute jobs to a remote macOS or Linux worker over strictly one-directional outbound SSH. Use when setting up a second Mac or Linux GPU box as a secure worker, rendering Blender animations/stills, offloading heavy FFmpeg/shader/audio pipelines, or live-shifting load mid-render ("offload more to worker", "throttle local", "check render status").
 ---
 
 # `render-farm` — Setup & Offload Skill

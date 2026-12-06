@@ -62,6 +62,10 @@ class TestValidatorsAndHelpers(unittest.TestCase):
         self.assertTrue(rf.validate_image_magic(b"\x76\x2f\x31\x01rest", "exr"))
         self.assertTrue(rf.validate_image_magic(b"RIFF1234WEBPrest", "webp"))
 
+    def test_detect_local_blender_returns_nonempty(self):
+        res = rf.detect_local_blender()
+        self.assertTrue(isinstance(res, str) and len(res) > 0)
+
 
 class TestSafeStagingPull(unittest.TestCase):
     def test_rejects_symlink_and_fifo(self):

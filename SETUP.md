@@ -1,6 +1,6 @@
 # Setup Guide (Human & AI Agent Runbook)
 
-This guide walks through setting up a **strictly one-directional** `controller (laptop) -> worker (remote Mac)` setup for `render-farm` from scratch.
+This guide walks through setting up a **strictly one-directional** `controller (macOS or Linux) -> worker (remote macOS or Linux)` setup for `render-farm` from scratch.
 
 If you are an AI agent setting this up for a user, follow Steps 1–7 in order. Never guess passwords, bypass OS/browser auth, or modify files outside what the user approves; ask the user to complete GUI/sudo/sign-in steps and verify each step before moving on.
 
@@ -54,6 +54,26 @@ On the **worker** Mac:
 5. **Security hygiene on the worker:**
    - Keep **Remote Login OFF** on the *controller* laptop and **macOS Firewall ON** (*System Settings → Network → Firewall*).
    - Avoid signing the worker into your primary Apple ID (Universal Clipboard, AirDrop, Handoff, and iCloud Drive bypass Tailscale and firewalls).
+
+### Alternative: Using a Linux Worker (e.g. NVIDIA / AMD GPU Box)
+
+`render-farm` works identically with a Linux worker (Ubuntu/Debian/Arch/etc.) — even when controlled from a macOS laptop:
+
+1. **Install base packages & enable SSH:**
+   ```bash
+   sudo apt update && sudo apt install -y openssh-server rsync ffmpeg python3 python3-numpy
+   sudo systemctl enable --now ssh
+   ```
+2. **Install official Tailscale:** follow `https://tailscale.com/download/linux`, run `sudo tailscale up`, enable auto-updates (`sudo tailscale set --auto-update`), and tag it `tag:worker` + disable key expiry in Step 4 just like a Mac worker.
+3. **Install the exact same Blender version as your controller** (verify SHA256 from `download.blender.org/release/`, unpack to `/opt/blender`, symlink `/usr/local/bin/blender -> /opt/blender/blender`):
+   - `render-farm` automatically detects `blender` on Linux (no `--remote-blender` flag needed unless it's in a custom path).
+   - Cycles GPU selection automatically picks **OPTIX → CUDA → HIP → ONEAPI → CPU** (with `OPENIMAGEDENOISE` on both sides so mixed macOS + Linux `--mode split` renders stay consistent).
+4. **Prevent sleep on headless Linux workers:**
+   ```bash
+   sudo systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target
+   ```
+   *(On Linux, `caffeinate` is skipped cleanly without error.)*
+5. **Security hygiene:** run the worker under a dedicated non-root user with no passwordless `sudo` and no access to your primary machine's SSH keys.
 
 ---
 

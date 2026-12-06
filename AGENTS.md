@@ -1,6 +1,6 @@
 # Agent Instructions for `render-farm`
 
-This repository provides a single-file, zero-dependency Python 3 CLI (`render-farm`) for offloading and dynamically splitting Blender, FFmpeg, Python, and general CLI compute workloads from a controller Mac to a remote worker over strictly one-directional outbound SSH.
+This repository provides a single-file, zero-dependency Python 3 CLI (`render-farm`) for offloading and dynamically splitting Blender, FFmpeg, Python, and general CLI compute workloads from a macOS/Linux controller to a macOS/Linux remote worker over strictly one-directional outbound SSH.
 
 ## When a user asks you to set this up on their machines
 1. Read [`SETUP.md`](SETUP.md) from top to bottom and follow Steps 1–6 in order.

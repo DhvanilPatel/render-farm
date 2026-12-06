@@ -1,15 +1,15 @@
 # render-farm
 
-A zero-dependency, strictly one-directional (outbound-only SSH) runner for offloading and dynamically splitting **Blender**, **FFmpeg**, **Python**, and general CLI workloads from a laptop to a dedicated worker Mac over **Tailscale** or LAN.
+A zero-dependency, strictly one-directional (outbound-only SSH) runner for offloading and dynamically splitting **Blender**, **FFmpeg**, **Python**, and general CLI workloads from a laptop (macOS or Linux) to a dedicated worker machine (**macOS Apple Silicon** or **Linux NVIDIA/AMD GPU**) over **Tailscale** or LAN.
 
 ## Set Up With an AI Agent (Fastest)
 
 Clone this repo on your controller Mac and tell Claude Code, Codex, or Antigravity:
 
-> **"Read `SETUP.md` and `AGENTS.md` in this repo and help me set up `render-farm` with my remote Mac."**
+> **"Read `SETUP.md` and `AGENTS.md` in this repo and help me set up `render-farm` with my remote Mac or Linux machine."**
 
 The repo ships with:
-- [`SETUP.md`](SETUP.md) — complete step-by-step setup & verification runbook (including Tailscale one-way ACLs, dedicated SSH hardening, Blender matching, and macOS gotchas).
+- [`SETUP.md`](SETUP.md) — complete step-by-step setup & verification runbook for macOS and Linux workers (Tailscale one-way ACLs, dedicated SSH hardening, Blender matching, and troubleshooting).
 - [`AGENTS.md`](AGENTS.md) (`CLAUDE.md` symlinked) — agent instructions & security invariants.
 - [`skills/render-farm/SKILL.md`](skills/render-farm/SKILL.md) — portable skill so any coding agent can use `render-farm` from any project.
 

@@ -325,6 +325,28 @@ def get_tailscale_ip() -> str:
     return "unavailable"
 
 
+def detect_local_blender() -> str:
+    if os.path.exists(DEFAULT_BLENDER):
+        return DEFAULT_BLENDER
+    return shutil.which("blender") or "blender"
+
+
+def resolve_remote_blender(host: str, explicit: str | None) -> str:
+    if explicit:
+        return explicit
+    r = ssh_run(
+        host,
+        f"if [ -x {shlex.quote(DEFAULT_BLENDER)} ]; then echo {shlex.quote(DEFAULT_BLENDER)}; "
+        f"else export PATH='/opt/homebrew/bin:/usr/local/bin:/usr/bin:$PATH'; command -v blender || echo blender; fi",
+        timeout=10,
+    )
+    if r.returncode == 0 and (r.stdout or "").strip():
+        cand = strip_ansi(r.stdout.splitlines()[0]).strip()
+        if cand:
+            return cand
+    return DEFAULT_BLENDER
+
+
 def get_blender_version(blender_path: str, ssh_host: str | None = None) -> tuple[bool, str]:
     try:
         if ssh_host:
@@ -1860,7 +1882,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         print("Error: --no-pull-frames requires `--mode remote --encode <out.mp4>`", file=sys.stderr)
         return 1
 
-    remote_blender = args.remote_blender or args.blender
+    remote_blender = resolve_remote_blender(args.host, args.remote_blender) if args.mode in ("split", "remote") else (args.remote_blender or args.blender)
     use_remote = args.mode in ("split", "remote")
     use_local = args.mode in ("split", "local")
     if args.mode == "split" and len(frames) == 1:
@@ -2445,7 +2467,7 @@ def cmd_ctl(args: argparse.Namespace) -> int:
 
 def cmd_doctor(args: argparse.Namespace) -> int:
     validate_safe_name(args.host, "host")
-    remote_blender = args.remote_blender or args.blender
+    remote_blender = resolve_remote_blender(args.host, args.remote_blender)
     target_hostname = resolve_ssh_hostname(args.host)
     ts_cli = get_tailscale_cli()
     ts_ip = get_tailscale_ip()
@@ -2563,7 +2585,7 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
 def main() -> int:
     user_cfg = load_user_config()
     def_host = user_cfg.get("host", "worker")
-    def_blender = user_cfg.get("blender", DEFAULT_BLENDER)
+    def_blender = user_cfg.get("blender", detect_local_blender())
     def_remote_blender = user_cfg.get("remote_blender", None)
 
     parser = argparse.ArgumentParser(
