@@ -1,19 +1,23 @@
 ---
 name: render-farm
-description: Offload or split heavy Blender (.blend or .py), FFmpeg, Python, or CLI compute jobs to the configured remote worker Mac over one-directional outbound SSH using `render-farm`. Use when rendering Blender animations/stills, offloading heavy FFmpeg/shader/audio pipelines, or live-shifting load mid-render ("offload more to remote", "throttle local", "check render status").
+description: Set up or use `render-farm` to offload and dynamically split heavy Blender (.blend or .py), FFmpeg, Python, or CLI compute jobs to a remote worker Mac over strictly one-directional outbound SSH. Use when setting up a second Mac as a secure worker, rendering Blender animations/stills, offloading heavy FFmpeg/shader/audio pipelines, or live-shifting load mid-render ("offload more to worker", "throttle local", "check render status").
 ---
 
-# `render-farm` Offload & Split Runner
+# `render-farm` — Setup & Offload Skill
 
-Use the global `render-farm` CLI (`~/.local/bin/render-farm`) whenever a job benefits from offloading to the remote worker Mac or splitting across both Macs.
+## First-Time Setup (Fresh Machine or New Worker)
+If `render-farm` is not installed yet or `render-farm doctor` fails:
+1. Locate this repo (or clone `render-farm`) and read `SETUP.md` in full.
+2. Run `./install.sh --with-skill` and create `~/.config/render-farm/config.json` (`0600`) with `{"host": "<worker-alias>"}`.
+3. Follow `SETUP.md` Steps 2–6: clean Tailscale (no duplicate Homebrew formula; use `exec` wrapper, never a plain symlink), one-way Tailscale policy (`tag:worker`, key expiry disabled, `"ssh": []`), hardened dedicated SSH key placed above `Host *` in `~/.ssh/config`, matching Blender versions, and live verification.
 
-## Check health first (when unsure)
+## Health Check
 ```bash
 render-farm doctor --json
 ```
 
-## Offload or split Blender renders
-- **100% offloaded (keeps laptop cool & fast):**
+## Blender Rendering (`.blend` or `.py`)
+- **100% offloaded (keeps laptop cool & responsive):**
   ```bash
   render-farm run <scene.blend|script.py> --out <dir> --mode remote
   ```
@@ -21,28 +25,30 @@ render-farm doctor --json
   ```bash
   render-farm run <scene.blend|script.py> --out <dir> --mode split
   ```
-- **Travel / slow Wi-Fi (render + encode remotely, pull only MP4):**
+- **Travel / slow Wi-Fi (render + FFmpeg-encode remotely, pull only the MP4):**
   ```bash
   render-farm run <scene.blend|script.py> --out <dir> --mode remote --encode <out.mp4> --no-pull-frames
   ```
-- **Fast iteration:** pass `--workspace <project-name>` for incremental `rsync`.
-- For new procedural `.py` scripts, exit early when `os.environ.get("RENDER_FARM_BUILD_ONLY") == "1"` right before the render loop so `render-farm` runs a single persistent Blender process with zero per-frame startup cost.
+- **Fast iteration:** add `--workspace <project-name>` for incremental `rsync`.
+- For procedural `.py` scripts, check `if os.environ.get("RENDER_FARM_BUILD_ONLY") == "1": sys.exit(0)` right before the render loop so `render-farm` keeps one persistent Blender process alive (0s per-frame startup).
 
-## Live mid-render load control
-When the user says their laptop feels slow (or wants to shift load mid-render):
+## Live Mid-Render Load Control
+Whenever the user says their laptop feels slow or wants to rebalance a running render:
 ```bash
-render-farm ctl status --json
-render-farm ctl offload          # Pause local immediately; remote finishes 100%
-render-farm ctl local-share 0.2  # Local takes ~20%, remote takes ~80%
-render-farm ctl throttle 8       # 8s breather between local frames/chunks
+render-farm ctl list --json      # Active jobs across all projects
+render-farm ctl status --json    # Progress, s/frame per worker, ETA
+render-farm ctl offload          # Pause laptop immediately; remote finishes 100%
+render-farm ctl local-share 0.2  # Cap laptop to ~20% of frames; remote takes ~80%
+render-farm ctl throttle 8       # Add an 8s breather between local chunks/frames
 render-farm ctl resume           # Full speed both Macs (lazily spawns local if started --mode remote)
-render-farm ctl cancel           # Cleanly stop job & remote process group
+render-farm ctl logs --worker remote
+render-farm ctl cancel           # Cleanly stops job and kills remote process group
 ```
 
-## Offload FFmpeg, Python shaders, Whisper, or arbitrary CLI jobs
+## Offload FFmpeg, Python, Whisper, or Any CLI Job
 ```bash
 render-farm exec --in <input_path> --out <local_out_dir> \
   --shell '<command writing outputs into "$RF_OUT">'
 ```
-- `$RF_OUT` and `$RF_JOB_DIR` are exported inside `--shell`.
+- `$RF_OUT` and `$RF_JOB_DIR` are exported inside `--shell`; pass extra `--in` flags as needed (or `--in src:custom_name`).
 - Outputs are pulled back safely without symlinks, FIFOs, devices, or remote executable bits.

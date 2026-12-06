@@ -1,25 +1,27 @@
 # render-farm
 
-A zero-dependency, strictly one-directional (outbound-only SSH) runner for offloading **Blender**, **FFmpeg**, **Python**, and general CLI workloads from a laptop to a dedicated worker machine over **Tailscale** or LAN.
+A zero-dependency, strictly one-directional (outbound-only SSH) runner for offloading and dynamically splitting **Blender**, **FFmpeg**, **Python**, and general CLI workloads from a laptop to a dedicated worker Mac over **Tailscale** or LAN.
 
-## Why this design
-- **Zero third-party dependencies:** Single pure Python 3 stdlib executable — zero PyPI/npm supply-chain surface.
-- **Strictly one-directional (zero inbound ports):** Your laptop opens **zero** TCP listening sockets. Remote Blender frame leasing and uploads run purely over the outbound SSH stdin/stdout pipe, and live mid-render control (`render-farm ctl`) uses a local `0600` Unix domain socket (`~/.cache/render-farm/jobs/<id>.sock`). Works seamlessly even when Tailscale ACLs completely block `worker -> laptop`.
-- **Safe remote pulls:** Uses `rsync -rt --max-size` (dropping symlinks, FIFOs, devices, remote exec bits, and gzip bombs) into a `0700` staging directory validated via `os.lstat` before atomic promotion.
-- **Orphan-proof & reconnect-resilient:** Child processes run in dedicated process groups with a stdin-EOF watchdog (and `caffeinate -dims -w <pid>` on macOS) so `Ctrl-C` or Wi-Fi drops never orphan GPU-burning Blender/FFmpeg processes. Remote workers reconnect automatically with exponential backoff.
-- **Project-agnostic & agent-friendly:** Works with any `.blend` file, procedural `.py` Blender script, FFmpeg pipeline, or arbitrary shell command from any directory.
+## Set Up With an AI Agent (Fastest)
 
----
+Clone this repo on your controller Mac and tell Claude Code, Codex, or Antigravity:
 
-## Install
+> **"Read `SETUP.md` and `AGENTS.md` in this repo and help me set up `render-farm` with my remote Mac."**
+
+The repo ships with:
+- [`SETUP.md`](SETUP.md) — complete step-by-step setup & verification runbook (including Tailscale one-way ACLs, dedicated SSH hardening, Blender matching, and macOS gotchas).
+- [`AGENTS.md`](AGENTS.md) (`CLAUDE.md` symlinked) — agent instructions & security invariants.
+- [`skills/render-farm/SKILL.md`](skills/render-farm/SKILL.md) — portable skill so any coding agent can use `render-farm` from any project.
+
+## Quick Install
 
 ```bash
-./install.sh
+./install.sh --with-skill
 ```
 
-This symlinks `./render-farm` into `~/.local/bin/render-farm`.
+This symlinks `./render-farm` into `~/.local/bin/render-farm` and wires `skills/render-farm` into `~/.agents/skills/` (and `~/.claude/skills/` if present).
 
-Set your default SSH host alias in `~/.config/render-farm/config.json` (or via `RENDER_FARM_HOST`):
+Then configure your default worker SSH alias in `~/.config/render-farm/config.json` (`chmod 600`):
 
 ```json
 {
@@ -29,60 +31,20 @@ Set your default SSH host alias in `~/.config/render-farm/config.json` (or via `
 }
 ```
 
----
-
-## Recommended One-Way Network & SSH Setup
-
-### 1. Dedicated hardened SSH (`~/.ssh/config`)
-Generate a dedicated key for the worker (`ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519_worker`) and put `Host worker` **above** any `Host *` wildcard block (`chmod 600 ~/.ssh/config`):
-
-```sshconfig
-Host worker
-    HostName worker.your-tailnet.ts.net
-    User worker
-    IdentityFile ~/.ssh/id_ed25519_worker
-    IdentitiesOnly yes
-    ClearAllForwardings yes
-    ForwardAgent no
-    ForwardX11 no
-    ForwardX11Trusted no
-    Tunnel no
-    PermitLocalCommand no
-    UpdateHostKeys no
-    StrictHostKeyChecking yes
-    ControlMaster no
-    ControlPersist no
-    ConnectTimeout 10
-    ServerAliveInterval 15
-    ServerAliveCountMax 3
-```
-
-### 2. One-way Tailscale policy
-Tag your worker machine as `tag:worker` (and disable key expiry on it), then use Tailscale `grants` + built-in `tests` so personal devices can reach `tag:worker`, while `tag:worker` has **zero** grants back to personal devices:
-
-```json
-{
-  "tagOwners": {
-    "tag:worker": ["autogroup:admin"]
-  },
-  "grants": [
-    { "src": ["autogroup:member"], "dst": ["tag:worker"], "ip": ["*"] },
-    { "src": ["autogroup:member"], "dst": ["autogroup:member"], "ip": ["*"] },
-    { "src": ["autogroup:member"], "dst": ["autogroup:internet"], "ip": ["*"] }
-  ],
-  "ssh": [],
-  "tests": [
-    { "src": "you@example.com", "accept": ["tag:worker:22"] },
-    { "src": "tag:worker", "deny": ["you@example.com:22", "you@example.com:3306", "you@example.com:6379"] }
-  ]
-}
-```
-
-*(Note: If both machines share a home Wi-Fi LAN, also bind local dev containers like MySQL/Redis to `127.0.0.1` or place the worker on a Guest Wi-Fi / isolated VLAN.)*
+See [`SETUP.md`](SETUP.md) for the full Tailscale one-way firewall + hardened SSH setup.
 
 ---
 
-## Usage
+## Why This Design
+- **Zero third-party dependencies:** Single pure Python 3 stdlib executable — zero PyPI/npm supply-chain surface.
+- **Strictly one-directional (zero inbound ports):** Your laptop opens **zero** TCP listening sockets. Remote Blender frame leasing and uploads run purely over the outbound SSH stdin/stdout pipe, and live mid-render control (`render-farm ctl`) uses per-job `0600` Unix domain sockets (`~/.cache/render-farm/jobs/<id>.sock`). Works seamlessly even when Tailscale ACLs completely block `worker -> laptop`.
+- **Safe remote pulls:** Uses `rsync -rt --max-size` (dropping symlinks, FIFOs, devices, remote exec bits, and gzip bombs) into a `0700` staging directory validated via `os.lstat` before atomic promotion.
+- **Orphan-proof & reconnect-resilient:** Child processes run in dedicated process groups with a stdin-EOF watchdog (and `caffeinate -dims -w <pid>` on macOS) so `Ctrl-C` or Wi-Fi drops never orphan GPU-burning Blender/FFmpeg processes. Remote workers reconnect automatically with exponential backoff.
+- **Project-agnostic & travel-friendly:** Auto-inherits `.blend` frame range/samples/format, supports custom `.py` templates, persistent `--workspace` incremental syncs, and `--encode out.mp4 --no-pull-frames` so slow travel Wi-Fi downloads only the finished `.mp4`.
+
+---
+
+## Everyday Usage
 
 ### Health check
 ```bash
@@ -134,10 +96,4 @@ render-farm exec --in ./frames --in ./audio.wav --out ./final \
 ```bash
 render-farm cleanup --older-than 24h --dry-run
 python3 -m unittest discover -s tests -v
-```
-
-### Optional Agent Skill
-A ready-to-use skill lives at `skills/render-farm/SKILL.md`. To expose it globally to coding agents (Antigravity, Claude Code, Codex):
-```bash
-ln -s "$(pwd)/skills/render-farm" ~/.agents/skills/render-farm
 ```
