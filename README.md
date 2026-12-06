@@ -27,7 +27,8 @@ Then configure your default worker SSH alias in `~/.config/render-farm/config.js
 {
   "host": "worker",
   "blender": "/Applications/Blender.app/Contents/MacOS/Blender",
-  "remote_blender": "/Applications/Blender.app/Contents/MacOS/Blender"
+  "remote_blender": "/Applications/Blender.app/Contents/MacOS/Blender",
+  "remote_workers": 1
 }
 ```
 
@@ -59,6 +60,9 @@ render-farm run path/to/scene.blend --out ./frames --mode split
 
 # Offload 100% to remote worker (laptop stays cool & quiet)
 render-farm run path/to/scene.blend --out ./frames --mode remote
+
+# Saturate high-RAM remote GPUs on fast frames with 2 concurrent Blender workers
+render-farm run path/to/scene.blend --out ./frames --mode remote --remote-workers 2
 
 # Slow travel Wi-Fi: render + FFmpeg-encode on worker, pull ONLY the MP4
 render-farm run path/to/scene.blend --out ./frames --mode remote --encode ./out.mp4 --no-pull-frames

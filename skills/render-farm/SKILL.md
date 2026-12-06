@@ -30,6 +30,7 @@ render-farm doctor --json
   render-farm run <scene.blend|script.py> --out <dir> --mode remote --encode <out.mp4> --no-pull-frames
   ```
 - **Fast iteration:** add `--workspace <project-name>` for incremental `rsync`.
+- **Saturate high-RAM remote GPUs on fast frames:** pass `--remote-workers 2` (overlaps GPU raytracing with CPU scene-update/PNG-write; configurable as `"remote_workers"` in `~/.config/render-farm/config.json`).
 - For procedural `.py` scripts, check `if os.environ.get("RENDER_FARM_BUILD_ONLY") == "1": sys.exit(0)` right before the render loop so `render-farm` keeps one persistent Blender process alive (0s per-frame startup).
 
 ## Live Mid-Render Load Control

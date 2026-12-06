@@ -171,6 +171,48 @@ class TestQueueStateAndCtl(unittest.TestCase):
                 srv.stop()
             self.assertFalse(sock.exists())
 
+    def test_multi_remote_workers_lease_isolation_pause_and_eta(self):
+        with tempfile.TemporaryDirectory() as td:
+            out = pathlib.Path(td)
+            st = self._make_state(out, frames=[1, 2, 3, 4, 5, 6], local_share=0.2)
+            r1 = st.lease("remote-1")
+            r2 = st.lease("remote-2")
+            self.assertEqual(r1["frames"], [1])
+            self.assertEqual(r2["frames"], [2])
+
+            # remote-2 cannot submit frame leased to remote-1
+            ok, _ = st.accept_remote_frame(1, "remote-2", 1.0, b"\x89PNG\r\n\x1a\nDATA", 1024)
+            self.assertFalse(ok)
+
+            # Each submits its own frame
+            ok1, _ = st.accept_remote_frame(1, "remote-1", 2.0, b"\x89PNG\r\n\x1a\nDATA1", 1024)
+            ok2, _ = st.accept_remote_frame(2, "remote-2", 2.0, b"\x89PNG\r\n\x1a\nDATA2", 1024)
+            self.assertTrue(ok1 and ok2)
+
+            # Combined rate across remote-1 (0.5 f/s) + remote-2 (0.5 f/s) = 1.0 f/s => ETA ~4.0s for 4 remaining
+            summary = st.status_dict()
+            self.assertAlmostEqual(summary["eta_s"], 4.0, delta=0.2)
+
+            # Pausing remote pauses all remote-* workers
+            st.update_config({"remote_paused": True})
+            self.assertEqual(st.lease("remote-1")["frames"], [])
+            self.assertEqual(st.lease("remote-2")["frames"], [])
+            self.assertEqual(st.lease("remote-1")["reason"], "remote_paused")
+
+            # If one remote worker disconnects while the other is healthy, remote stays healthy
+            st.update_config({"remote_paused": False})
+            st.on_worker_exit("remote-2", unexpected=True, reconnecting=True)
+            st.heartbeat("remote-1")
+            with st.lock:
+                self.assertTrue(st._is_remote_healthy_locked())
+
+    def test_embedded_scripts_compile_and_handle_system_exit(self):
+        compile(rf.BLENDER_PERSISTENT_WORKER_PY, "<persistent>", "exec")
+        compile(rf.OUTER_WORKER_STDIO, "<outer>", "exec")
+        compile(rf.REMOTE_EXEC_WRAPPER, "<exec>", "exec")
+        self.assertIn("except SystemExit", rf.BLENDER_PERSISTENT_WORKER_PY)
+        self.assertIn("trigger_shutdown", rf.OUTER_WORKER_STDIO)
+
 
 if __name__ == "__main__":
     unittest.main()
