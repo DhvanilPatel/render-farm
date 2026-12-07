@@ -32,6 +32,8 @@ class TestValidatorsAndHelpers(unittest.TestCase):
     def test_normalize_pattern(self):
         self.assertEqual(rf.normalize_pattern("f_{frame:04d}.{ext}", "png").format(frame=7), "f_0007.png")
         self.assertEqual(rf.normalize_pattern("shot_###.{ext}", "exr").format(frame=42), "shot_042.exr")
+        self.assertEqual(rf.normalize_pattern("f_{frame:04d}", "png").format(frame=7), "f_0007.png")
+        self.assertEqual(rf.normalize_pattern("frame_####", "jpg").format(frame=9), "frame_0009.jpg")
         for bad in ("../f_{frame:04d}.png", "sub/f_{frame:04d}.png", "no_placeholder.png", ".hidden_{frame:04d}.png"):
             with self.assertRaises(ValueError):
                 rf.normalize_pattern(bad, "png")
