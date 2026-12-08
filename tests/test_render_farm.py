@@ -216,5 +216,43 @@ class TestQueueStateAndCtl(unittest.TestCase):
         self.assertIn("trigger_shutdown", rf.OUTER_WORKER_STDIO)
 
 
+class TestModalHelpers(unittest.TestCase):
+    def test_validate_gpu_spec(self):
+        for good in ("L40S", "A10G", "L4", "T4", "H100", "A100-80GB", "L40S:1"):
+            self.assertEqual(rf.validate_gpu_spec(good), good)
+        for bad in ("", "-L40S", "L40S;id", "L40S $(whoami)", "gpu with space"):
+            with self.assertRaises(ValueError):
+                rf.validate_gpu_spec(bad)
+
+    def test_list_modal_profiles_parses_headers_only(self):
+        with tempfile.TemporaryDirectory() as td:
+            fake_home = pathlib.Path(td)
+            (fake_home / ".modal.toml").write_text(
+                "[personal]\n"
+                'token_id = "ak-secret-1"\n'
+                'token_secret = "as-secret-1"\n'
+                "active = true\n\n"
+                "[work-org]\n"
+                'token_id = "ak-secret-2"\n'
+                'token_secret = "as-secret-2"\n',
+                encoding="utf-8",
+            )
+            orig_home = pathlib.Path.home
+            try:
+                pathlib.Path.home = classmethod(lambda cls: fake_home)
+                profiles, active = rf.list_modal_profiles()
+            finally:
+                pathlib.Path.home = orig_home
+            self.assertEqual(profiles, ["personal", "work-org"])
+            self.assertEqual(active, "personal")
+
+    def test_modal_worker_compiles_without_modal_sdk(self):
+        mw_path = REPO_ROOT / "modal_worker.py"
+        src = mw_path.read_text(encoding="utf-8")
+        compile(src, str(mw_path), "exec")
+        self.assertIn("except SystemExit", src)
+        self.assertIn("bpy.app.handlers.render_pre.append", src)
+
+
 if __name__ == "__main__":
     unittest.main()

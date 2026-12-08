@@ -1,6 +1,6 @@
 # render-farm
 
-A zero-dependency, strictly one-directional (outbound-only SSH) runner for offloading and dynamically splitting **Blender**, **FFmpeg**, **Python**, and general CLI workloads from a laptop (macOS or Linux) to a dedicated worker machine (**macOS Apple Silicon** or **Linux NVIDIA/AMD GPU**) over **Tailscale** or LAN.
+A zero-dependency, strictly one-directional (outbound-only SSH) runner for offloading and dynamically splitting **Blender**, **FFmpeg**, **Python**, and general CLI workloads from a laptop (macOS or Linux) to a dedicated worker machine (**macOS Apple Silicon** or **Linux NVIDIA/AMD GPU**) over **Tailscale** or LAN — plus optional **Modal serverless multi-GPU NVIDIA OptiX** fan-out (`--mode modal`).
 
 ## Set Up With an AI Agent (Fastest)
 
@@ -67,7 +67,15 @@ render-farm run path/to/scene.blend --out ./frames --mode remote --remote-worker
 # Slow travel Wi-Fi: render + FFmpeg-encode on worker, pull ONLY the MP4
 render-farm run path/to/scene.blend --out ./frames --mode remote --encode ./out.mp4 --no-pull-frames
 
-# Fast iterative work with a persistent remote workspace (incremental rsync)
+# Serverless cloud multi-GPU burst on Modal (NVIDIA OptiX, pulls ONLY the MP4 + manifest)
+render-farm run path/to/scene.blend --out ./frames --mode modal --gpu L40S --modal-workers 8 \
+  --encode ./out.mp4 --crf 10 --no-pull-frames
+
+# Switch between multiple Modal accounts/workspaces (e.g. personal vs work profile in ~/.modal.toml)
+render-farm run path/to/scene.blend --out ./frames --mode modal --modal-profile work \
+  --gpu L40S --modal-workers 8 --encode ./out.mp4 --no-pull-frames
+
+# Fast iterative work with a persistent remote workspace (incremental rsync / Modal Volume)
 render-farm run path/to/scene.blend --out ./frames --mode split --workspace my-project
 
 # Procedural .py script with custom pattern & CLI args
@@ -96,8 +104,26 @@ render-farm exec --in ./frames --in ./audio.wav --out ./final \
   --shell 'ffmpeg -y -framerate 24 -i frames/f_%04d.png -i audio.wav -c:v libx264 -pix_fmt yuv420p "$RF_OUT/reel.mp4"'
 ```
 
+### Optional: Modal Serverless Multi-GPU Setup (`--mode modal`)
+Keep `render-farm` itself zero-dependency by installing the Modal SDK in an isolated venv:
+```bash
+uv venv --managed-python --python 3.12 ~/.local/share/render-farm-modal/.venv
+uv pip install --python ~/.local/share/render-farm-modal/.venv/bin/python modal
+ln -sf ~/.local/share/render-farm-modal/.venv/bin/modal ~/.local/bin/modal
+
+# Authenticate your default profile and deploy the SHA256-verified Blender OptiX worker once
+modal token new
+render-farm modal-deploy
+
+# Optional: add a second Modal workspace/account (e.g. work org) and deploy there too
+modal token new --profile work
+render-farm modal-deploy --modal-profile work
+```
+Use `--modal-profile <name>` (or `"modal_profile"` in `~/.config/render-farm/config.json`) to pick which Modal workspace is billed. Temporary frames are cleaned off the Modal Volume automatically; prune persistent workspaces with `render-farm cleanup --modal --workspace <name>`.
+
 ### Maintenance & tests
 ```bash
 render-farm cleanup --older-than 24h --dry-run
+render-farm cleanup --modal --workspace my-project
 python3 -m unittest discover -s tests -v
 ```

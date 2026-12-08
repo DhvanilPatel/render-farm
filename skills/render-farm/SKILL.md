@@ -1,6 +1,6 @@
 ---
 name: render-farm
-description: Set up or use `render-farm` to offload and dynamically split heavy Blender (.blend or .py), FFmpeg, Python, or CLI compute jobs to a remote macOS or Linux worker over strictly one-directional outbound SSH. Use when setting up a second Mac or Linux GPU box as a secure worker, rendering Blender animations/stills, offloading heavy FFmpeg/shader/audio pipelines, or live-shifting load mid-render ("offload more to worker", "throttle local", "check render status").
+description: Set up or use `render-farm` to offload and dynamically split heavy Blender (.blend or .py), FFmpeg, Python, or CLI compute jobs to a remote macOS/Linux worker over strictly one-directional outbound SSH or to serverless multi-GPU NVIDIA OptiX containers on Modal (`--mode modal`). Use when setting up a second Mac or Linux GPU box as a secure worker, rendering Blender animations/stills locally, remotely, or on Modal GPUs, offloading heavy FFmpeg/shader/audio pipelines, or live-shifting load mid-render ("offload more to worker", "throttle local", "check render status").
 ---
 
 # `render-farm` — Setup & Offload Skill
@@ -29,6 +29,14 @@ render-farm doctor --json
   ```bash
   render-farm run <scene.blend|script.py> --out <dir> --mode remote --encode <out.mp4> --no-pull-frames
   ```
+- **Serverless multi-GPU burst on Modal (NVIDIA OptiX, pulls only the MP4 + `.json` manifest):**
+  ```bash
+  render-farm run <scene.blend|script.py> --out <dir> --mode modal --gpu L40S --modal-workers 8 \
+    --encode <out.mp4> --crf 10 --no-pull-frames
+  ```
+  - Pass `--modal-profile <name>` to bill a specific workspace from `~/.modal.toml` (add new profiles with `modal token new --profile <name>` + `render-farm modal-deploy --modal-profile <name>`).
+  - Legacy macOS `.py` scripts calling `METAL` are automatically promoted to NVIDIA `OPTIX` GPU-only via `render_pre` hook.
+  - Clean up Modal workspaces with `render-farm cleanup --modal --workspace <name>`.
 - **Fast iteration:** add `--workspace <project-name>` for incremental `rsync`.
 - **Saturate high-RAM remote GPUs on fast frames:** pass `--remote-workers 2` (overlaps GPU raytracing with CPU scene-update/PNG-write; configurable as `"remote_workers"` in `~/.config/render-farm/config.json`).
 - For procedural `.py` scripts, check `if os.environ.get("RENDER_FARM_BUILD_ONLY") == "1": sys.exit(0)` right before the render loop so `render-farm` keeps one persistent Blender process alive (0s per-frame startup).
