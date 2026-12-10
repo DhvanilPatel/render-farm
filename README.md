@@ -128,6 +128,8 @@ Use `--modal-profile <name>` (or `"modal_profile"` in `~/.config/render-farm/con
 ### Maintenance & tests
 ```bash
 render-farm cleanup --older-than 24h --dry-run
-render-farm cleanup --modal --workspace my-project
+render-farm cleanup --workspaces --older-than 48h --dry-run
+render-farm cleanup --modal --workspaces --older-than 48h --dry-run
+render-farm modal-budget --compact
 python3 -m unittest discover -s tests -v
 ```

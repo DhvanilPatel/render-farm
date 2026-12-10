@@ -2053,6 +2053,7 @@ def cmd_run_modal(
         "job_id": job_id,
         "gpu": args.gpu,
         "modal_workers": int(args.modal_workers),
+        "min_frames_per_worker": int(args.min_frames_per_worker),
         "modal_profile": args.modal_profile,
         "budget_cap_usd": args.modal_budget,
         "frames": to_render,
@@ -2127,6 +2128,8 @@ def cmd_run(args: argparse.Namespace) -> int:
             validate_gpu_spec(args.gpu)
             if args.modal_workers < 1 or args.modal_workers > 64:
                 raise ValueError("--modal-workers must be in [1, 64]")
+            if args.min_frames_per_worker < 1:
+                raise ValueError("--min-frames-per-worker must be >= 1")
             if args.modal_budget is not None and (not math.isfinite(args.modal_budget) or args.modal_budget <= 0):
                 raise ValueError("--modal-budget must be > 0")
         if args.lease_timeout <= 0 or not math.isfinite(args.lease_timeout):
@@ -2950,6 +2953,8 @@ def cmd_modal_budget(args: argparse.Namespace) -> int:
         cmd += ["--set", f"{args.set_cap:.2f}"]
     if args.unlimited:
         cmd.append("--unlimited")
+    if args.compact:
+        cmd.append("--compact")
     if args.month:
         cmd += ["--month", args.month]
     if args.json:
@@ -2964,6 +2969,7 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
                 validate_safe_name(args.workspace, "workspace")
             if args.modal_profile:
                 validate_safe_name(args.modal_profile, "modal-profile")
+            max_age_s = parse_duration_spec(args.older_than)
         except ValueError as e:
             print(f"Error: {e}", file=sys.stderr)
             return 1
@@ -2979,6 +2985,10 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
         cmd = [modal_py, str(worker_script), "cleanup"]
         if args.workspace:
             cmd += ["--workspace", args.workspace]
+        if args.workspaces:
+            cmd += ["--workspaces", "--older-than-sec", str(max_age_s)]
+        if args.dry_run:
+            cmd.append("--dry-run")
         return subprocess.run(cmd, env=env).returncode
 
     try:
@@ -2988,18 +2998,34 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
         print(f"Error: {e}", file=sys.stderr)
         return 1
 
+    roots = ("~/render-farm-jobs", "~/render-farm-exec", "~/render-farm-workspaces") if args.workspaces else ("~/render-farm-jobs", "~/render-farm-exec")
     py = (
         "import os, shutil, time\n"
         f"cutoff = time.time() - {max_age_s}\n"
         f"dry = {bool(args.dry_run)!r}\n"
+        f"roots = {roots!r}\n"
+        "def latest_mtime(path):\n"
+        "    best = os.path.getmtime(path)\n"
+        "    if os.path.isdir(path):\n"
+        "        for dp, _ds, fs in os.walk(path):\n"
+        "            try:\n"
+        "                mt = os.path.getmtime(dp)\n"
+        "                if mt > best: best = mt\n"
+        "            except OSError: pass\n"
+        "            for fn in fs:\n"
+        "                try:\n"
+        "                    mt = os.path.getmtime(os.path.join(dp, fn))\n"
+        "                    if mt > best: best = mt\n"
+        "                except OSError: pass\n"
+        "    return best\n"
         "removed = 0\n"
-        "for root in ('~/render-farm-jobs', '~/render-farm-exec'):\n"
+        "for root in roots:\n"
         "    rp = os.path.expanduser(root)\n"
         "    if not os.path.isdir(rp): continue\n"
         "    for name in sorted(os.listdir(rp)):\n"
         "        p = os.path.join(rp, name)\n"
         "        try:\n"
-        "            if os.path.getmtime(p) < cutoff:\n"
+        "            if latest_mtime(p) < cutoff:\n"
         "                print(('WOULD REMOVE' if dry else 'REMOVED'), p)\n"
         "                if not dry:\n"
         "                    shutil.rmtree(p, ignore_errors=True)\n"
@@ -3055,6 +3081,7 @@ def main() -> int:
     p_run.add_argument("--mode", choices=["split", "remote", "local", "modal"], default="split")
     p_run.add_argument("--gpu", default=def_modal_gpu, help="Modal GPU type for `--mode modal` (default: L40S; e.g. L40S, A10G, L4, T4, H100)")
     p_run.add_argument("--modal-workers", type=int, default=def_modal_workers, help="Parallel Modal GPU containers for `--mode modal` (default: 8, max: 64)")
+    p_run.add_argument("--min-frames-per-worker", type=int, default=int(user_cfg.get("modal_min_frames_per_worker", 16)), help="Auto-clamp Modal GPUs so each container gets at least N frames (default: 16; pass 1 to disable)")
     p_run.add_argument("--modal-profile", default=def_modal_profile, help="Modal profile name from ~/.modal.toml (e.g. personal vs work workspace)")
     p_run.add_argument("--modal-budget", type=float, default=def_modal_budget, help="Optional tighter monthly USD cap for `--mode modal` (cannot exceed Volume cap)")
     p_run.add_argument("--script-mode", choices=["auto", "cli", "build"], default="auto")
@@ -3115,6 +3142,7 @@ def main() -> int:
     p_mbud = sub.add_parser("modal-budget", help="Inspect or set the hard monthly USD spend cap on the Modal Volume")
     p_mbud.add_argument("--set", dest="set_cap", type=float, default=None, help="Set hard monthly USD cap (e.g. 50)")
     p_mbud.add_argument("--unlimited", action="store_true", help="Remove the monthly USD cap")
+    p_mbud.add_argument("--compact", action="store_true", help="Compact ledger slice files into _rollup.json on Modal Volume")
     p_mbud.add_argument("--month", default=None, help="Month to inspect (YYYY-MM, default current UTC month)")
     p_mbud.add_argument("--modal-profile", default=def_modal_profile, help="Modal profile name from ~/.modal.toml")
     p_mbud.add_argument("--json", action="store_true")
@@ -3123,8 +3151,9 @@ def main() -> int:
     p_clean.add_argument("--older-than", default="24h", help="Age threshold, e.g. 30m, 24h, 7d")
     p_clean.add_argument("--dry-run", action="store_true")
     p_clean.add_argument("--host", default=def_host)
-    p_clean.add_argument("--modal", action="store_true", help="Clean Modal volume temporary jobs (or --workspace)")
+    p_clean.add_argument("--modal", action="store_true", help="Clean Modal volume temporary jobs (or --workspace / --workspaces)")
     p_clean.add_argument("--workspace", default=None, help="With --modal, remove a specific Modal workspace")
+    p_clean.add_argument("--workspaces", action="store_true", help="Also prune stale workspaces older than --older-than (SSH or --modal)")
     p_clean.add_argument("--modal-profile", default=def_modal_profile, help="With --modal, target a specific Modal profile")
 
     raw_argv = sys.argv[1:]

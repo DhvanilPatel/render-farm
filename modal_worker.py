@@ -37,6 +37,9 @@ VOL_NAME = "render-farm-vol"
 VOL_MOUNT = "/rf_vol"
 BUDGET_CAP_VOL_PATH = "budget/monthly_cap_usd.txt"
 BUDGET_EXCEEDED_EXIT_CODE = 42
+BUDGET_ROLLUP_NAME = "_rollup.json"
+BUDGET_COST_RE = re.compile(r"-c(\d{1,12})-")
+BUDGET_COST_SCALE = 100_000.0  # 1 unit = $0.00001 (0.001 cent)
 
 BLENDER_VERSION = "5.3.0"
 BLENDER_URL = "https://download.blender.org/release/Blender5.3/blender-5.3.0-linux-x64.tar.xz"
@@ -67,6 +70,13 @@ def _gpu_rate_per_sec(gpu: str) -> float:
     return GPU_RATE_PER_SEC.get(base, GPU_RATE_PER_SEC.get(base.split("-")[0], 0.000632))
 
 
+def _parse_cost_from_filename(name: str) -> float | None:
+    m = BUDGET_COST_RE.search(name)
+    if not m:
+        return None
+    return int(m.group(1)) / BUDGET_COST_SCALE
+
+
 def _container_read_budget_state(month_key: str) -> tuple[float | None, float, int]:
     """Read monthly cap and real-time ledger spend from mounted Modal Volume inside container."""
     cap_path = pathlib.Path(f"{VOL_MOUNT}/{BUDGET_CAP_VOL_PATH}")
@@ -86,7 +96,21 @@ def _container_read_budget_state(month_key: str) -> tuple[float | None, float, i
     entries = 0
     if ledger_dir.is_dir():
         for fp in ledger_dir.iterdir():
-            if not fp.name.endswith(".json"):
+            name = fp.name
+            if not name.endswith(".json") or name.startswith("."):
+                continue
+            if name == BUDGET_ROLLUP_NAME:
+                try:
+                    rec = json.loads(fp.read_text(encoding="utf-8"))
+                    spent_usd += float(rec.get("rollup_usd", 0.0))
+                    entries += int(rec.get("rollup_slices", 0))
+                except Exception:
+                    pass
+                continue
+            fast_cost = _parse_cost_from_filename(name)
+            if fast_cost is not None:
+                spent_usd += fast_cost
+                entries += 1
                 continue
             try:
                 rec = json.loads(fp.read_text(encoding="utf-8"))
@@ -105,12 +129,13 @@ def _container_record_spend(
     elapsed_s: float,
     frames_ok: int,
 ) -> float:
-    """Write an atomic per-slice spend record to Modal Volume (lock-free across parallel GPUs)."""
+    """Write an atomic per-slice spend record to Modal Volume (lock-free, O(1) cost in filename)."""
     # Add 10% buffer over inner elapsed_s to account for container startup/teardown billing
     est_usd = max(0.0, elapsed_s) * _gpu_rate_per_sec(gpu) * 1.10
+    cost_units = max(0, int(round(est_usd * BUDGET_COST_SCALE)))
     ledger_dir = pathlib.Path(f"{VOL_MOUNT}/budget/{month_key}")
     ledger_dir.mkdir(parents=True, exist_ok=True)
-    rec_name = f"{job_id}-s{slice_idx:03d}-{os.getpid()}-{int(time.time() * 1000)}.json"
+    rec_name = f"{job_id}-s{slice_idx:03d}-c{cost_units:08d}-{os.getpid()}-{int(time.time() * 1000)}.json"
     rec_path = ledger_dir / rec_name
     tmp_path = ledger_dir / f".{rec_name}.tmp"
     payload = {
@@ -539,10 +564,10 @@ def render_slice(cfg: dict[str, Any]) -> dict[str, Any]:
 
 @app.function(
     image=blender_image,
-    cpu=4.0,
+    cpu=8.0,
     memory=4096,
     timeout=900,
-    scaledown_window=10,
+    scaledown_window=60,
     volumes={VOL_MOUNT: vol},
 )
 def encode_job(
@@ -613,6 +638,77 @@ def encode_job(
         }
     finally:
         shutil.rmtree(link_dir, ignore_errors=True)
+
+
+@app.function(
+    image=modal.Image.debian_slim(python_version="3.12"),
+    cpu=2.0,
+    memory=512,
+    timeout=120,
+    scaledown_window=10,
+    volumes={VOL_MOUNT: vol},
+)
+def compact_budget(month_key: str) -> dict[str, Any]:
+    """Compact legacy budget slice files on mounted POSIX volume into one _rollup.json (<0.1s)."""
+    vol.reload()
+    ledger_dir = pathlib.Path(f"{VOL_MOUNT}/budget/{month_key}")
+    if not ledger_dir.is_dir():
+        return {"ok": True, "compacted": 0, "rollup_usd": 0.0, "rollup_slices": 0}
+
+    rollup_path = ledger_dir / BUDGET_ROLLUP_NAME
+    rollup_usd = 0.0
+    rollup_slices = 0
+    if rollup_path.exists():
+        try:
+            prev = json.loads(rollup_path.read_text(encoding="utf-8"))
+            rollup_usd = float(prev.get("rollup_usd", 0.0))
+            rollup_slices = int(prev.get("rollup_slices", 0))
+        except Exception:
+            pass
+
+    to_delete: list[pathlib.Path] = []
+    for fp in ledger_dir.iterdir():
+        name = fp.name
+        if not name.endswith(".json") or name.startswith(".") or name == BUDGET_ROLLUP_NAME:
+            continue
+        # Compact legacy files (no -c cost tag) and older tagged files (>5 min old) to keep directory tiny
+        fast_cost = _parse_cost_from_filename(name)
+        is_legacy = fast_cost is None
+        is_old = False
+        try:
+            is_old = (time.time() - fp.stat().st_mtime) > 300
+        except OSError:
+            pass
+        if not is_legacy and not is_old:
+            continue
+        try:
+            val = fast_cost if fast_cost is not None else float(json.loads(fp.read_text(encoding="utf-8")).get("est_usd", 0.0))
+            rollup_usd += val
+            rollup_slices += 1
+            to_delete.append(fp)
+        except Exception:
+            continue
+
+    if to_delete:
+        tmp_p = ledger_dir / f".{BUDGET_ROLLUP_NAME}.{os.getpid()}.tmp"
+        tmp_p.write_text(
+            json.dumps({"rollup_usd": round(rollup_usd, 6), "rollup_slices": rollup_slices, "updated_ts": round(time.time(), 2)}),
+            encoding="utf-8",
+        )
+        os.replace(tmp_p, rollup_path)
+        for fp in to_delete:
+            try:
+                fp.unlink()
+            except OSError:
+                pass
+        vol.commit()
+
+    return {
+        "ok": True,
+        "compacted": len(to_delete),
+        "rollup_usd": round(rollup_usd, 4),
+        "rollup_slices": rollup_slices,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -704,8 +800,10 @@ def _download_volume_file(volume: modal.Volume, remote_path: str, local_dest: pa
         raise
 
 
-def _split_frames(frames: list[int], n_workers: int) -> list[list[int]]:
-    n_workers = max(1, min(n_workers, len(frames)))
+def _split_frames(frames: list[int], n_workers: int, min_frames_per_worker: int = 1) -> list[list[int]]:
+    min_f = max(1, int(min_frames_per_worker))
+    max_sensible = max(1, len(frames) // min_f)
+    n_workers = max(1, min(n_workers, len(frames), max_sensible))
     # Contiguous slices keep persistent_data + temporal coherence warm inside each GPU container
     chunks: list[list[int]] = []
     q, r = divmod(len(frames), n_workers)
@@ -718,7 +816,7 @@ def _split_frames(frames: list[int], n_workers: int) -> list[list[int]]:
 
 
 def _client_read_budget_status(volume: modal.Volume, month_key: str | None = None) -> dict[str, Any]:
-    """Combine Modal Environment.billing.summary() + real-time Volume ledger + Volume monthly cap."""
+    """Combine Modal Environment.billing.summary() + O(1) Volume ledger + Volume monthly cap."""
     mk = month_key or _utc_month_key()
     env_name = "default"
     modal_metered_usd: float | None = None
@@ -742,20 +840,64 @@ def _client_read_budget_status(volume: modal.Volume, month_key: str | None = Non
 
     ledger_usd = 0.0
     ledger_slices = 0
+    legacy_paths: list[str] = []
+    has_rollup = False
     try:
         entries = volume.listdir(f"budget/{mk}")
-        json_paths = [e.path.lstrip("/") for e in entries if e.path.endswith(".json")]
-        if json_paths:
-            def _read_rec(p: str) -> float:
+        for e in entries:
+            p = e.path.lstrip("/")
+            name = os.path.basename(p)
+            if not name.endswith(".json") or name.startswith("."):
+                continue
+            if name == BUDGET_ROLLUP_NAME:
+                has_rollup = True
+                continue
+            fast_cost = _parse_cost_from_filename(name)
+            if fast_cost is not None:
+                ledger_usd += fast_cost
+                ledger_slices += 1
+            else:
+                legacy_paths.append(p)
+
+        if has_rollup:
+            try:
+                rec = json.loads(b"".join(volume.read_file(f"budget/{mk}/{BUDGET_ROLLUP_NAME}")).decode("utf-8"))
+                ledger_usd += float(rec.get("rollup_usd", 0.0))
+                ledger_slices += int(rec.get("rollup_slices", 0))
+            except Exception:
+                pass
+
+        if legacy_paths:
+            # If many legacy untagged files exist, compact them server-side in <1s instead of N network RPCs!
+            compacted = False
+            if len(legacy_paths) > 12:
                 try:
-                    data = b"".join(volume.read_file(p))
-                    return float(json.loads(data.decode("utf-8")).get("est_usd", 0.0))
+                    fn_compact = modal.Function.from_name(APP_NAME, "compact_budget")
+                    cres = fn_compact.remote(mk)
+                    if cres and cres.get("ok"):
+                        # Re-read fast post-compaction state (1 rollup read + filename parse)
+                        ledger_usd = float(cres.get("rollup_usd", 0.0))
+                        ledger_slices = int(cres.get("rollup_slices", 0))
+                        for e2 in volume.listdir(f"budget/{mk}"):
+                            n2 = os.path.basename(e2.path.lstrip("/"))
+                            fc2 = _parse_cost_from_filename(n2)
+                            if fc2 is not None:
+                                ledger_usd += fc2
+                                ledger_slices += 1
+                        compacted = True
                 except Exception:
-                    return 0.0
-            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-                vals = list(pool.map(_read_rec, json_paths))
-            ledger_usd = sum(vals)
-            ledger_slices = len(json_paths)
+                    compacted = False
+            if not compacted:
+                def _read_rec(p: str) -> float:
+                    try:
+                        data = b"".join(volume.read_file(p))
+                        return float(json.loads(data.decode("utf-8")).get("est_usd", 0.0))
+                    except Exception:
+                        return 0.0
+                with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+                    vals = list(pool.map(_read_rec, legacy_paths))
+                ledger_usd += sum(vals)
+                ledger_slices += len(legacy_paths)
     except Exception:
         pass
 
@@ -794,6 +936,7 @@ def run_modal_job(job: dict[str, Any]) -> int:
     job_id = job["job_id"]
     gpu = job.get("gpu", "L40S")
     n_workers = int(job.get("modal_workers", 8))
+    min_frames_per_worker = max(1, int(job.get("min_frames_per_worker", 16)))
     frames: list[int] = [int(x) for x in job["frames"]]
     outdir = pathlib.Path(job["outdir"]).resolve()
     scene_path = pathlib.Path(job["scene_path"]).resolve()
@@ -867,20 +1010,25 @@ def run_modal_job(job: dict[str, Any]) -> int:
     n_up, b_up = _upload_workspace(
         volume, scene_path, scene_dir, vol_ws_prefix, sync_file_only, excludes, cache_manifest
     )
+    slices = _split_frames(frames, n_workers, min_frames_per_worker=min_frames_per_worker)
     prof_str = f" profile={profile}" if profile != "default" else ""
     bud_str = (
         f" | budget=${bstat['effective_spent_usd']:.2f}/${eff_cap:.2f}"
         if eff_cap is not None
         else ""
     )
+    clamp_str = (
+        f" (auto-clamped from {min(n_workers, len(frames))}; min {min_frames_per_worker}f/GPU)"
+        if len(slices) < min(n_workers, len(frames))
+        else ""
+    )
     print(
-        f"render-farm modal {job_id}{prof_str} | gpu={gpu} x {min(n_workers, len(frames))} | "
+        f"render-farm modal {job_id}{prof_str} | gpu={gpu} x {len(slices)}{clamp_str} | "
         f"frames={frames[0]}..{frames[-1]} ({len(frames)}f) | "
         f"uploaded {n_up} file(s) ({b_up / (1024**2):.1f} MB) in {time.time() - t_up:.1f}s{bud_str}",
         flush=True,
     )
 
-    slices = _split_frames(frames, n_workers)
     slice_cfgs = [
         {
             "job_id": job_id,
@@ -1029,9 +1177,13 @@ def main() -> int:
     p_ren.add_argument("--config", required=True, help="Path to job JSON config")
     p_cln = sub.add_parser("cleanup")
     p_cln.add_argument("--workspace", default=None, help="Remove a specific workspace (or all jobs/ if omitted)")
+    p_cln.add_argument("--workspaces", action="store_true", help="Prune stale workspaces older than --older-than-sec")
+    p_cln.add_argument("--older-than-sec", type=float, default=48 * 3600.0, help="Age threshold in seconds for --workspaces")
+    p_cln.add_argument("--dry-run", action="store_true", help="Show what would be removed without deleting")
     p_bud = sub.add_parser("budget")
     p_bud.add_argument("--set", dest="set_cap", type=float, default=None, help="Set hard monthly USD cap on Modal Volume")
     p_bud.add_argument("--unlimited", action="store_true", help="Remove the monthly USD cap from Modal Volume")
+    p_bud.add_argument("--compact", action="store_true", help="Compact ledger slice files into _rollup.json on Modal Volume")
     p_bud.add_argument("--month", default=None, help="Month to inspect (YYYY-MM, default current UTC month)")
     p_bud.add_argument("--json", action="store_true", help="Output JSON")
     args = ap.parse_args()
@@ -1051,6 +1203,12 @@ def main() -> int:
             _client_set_budget_cap(volume, args.set_cap)
         elif args.unlimited:
             _client_set_budget_cap(volume, None)
+        if args.compact:
+            mk = args.month or _utc_month_key()
+            fn_compact = modal.Function.from_name(APP_NAME, "compact_budget")
+            cres = fn_compact.remote(mk)
+            if not args.json:
+                print(f"Compacted {cres.get('compacted', 0)} ledger file(s) -> _rollup.json (${cres.get('rollup_usd', 0.0):.4f})")
         st = _client_read_budget_status(volume, month_key=args.month)
         if args.json:
             print(json.dumps(st, indent=2))
@@ -1069,16 +1227,43 @@ def main() -> int:
         return BUDGET_EXCEEDED_EXIT_CODE if st["exceeded"] else 0
     if args.cmd == "cleanup":
         volume = modal.Volume.from_name(VOL_NAME, create_if_missing=True)
+        profile = os.environ.get("MODAL_PROFILE") or "default"
+        safe_profile = re.sub(r"[^A-Za-z0-9._-]", "_", profile)
+        cache_dir = pathlib.Path.home() / ".cache" / "render-farm" / "modal-manifests"
+        if args.workspaces:
+            cutoff = time.time() - max(0.0, float(args.older_than_sec))
+            removed = 0
+            try:
+                entries = volume.listdir("workspaces")
+            except Exception:
+                entries = []
+            for e in entries:
+                ws_path = e.path.lstrip("/")
+                ws_name = os.path.basename(ws_path)
+                mtime = float(getattr(e, "mtime", 0) or 0)
+                if mtime > 0 and mtime < cutoff:
+                    print(("WOULD REMOVE" if args.dry_run else "REMOVED"), f"modal:{ws_path}")
+                    if not args.dry_run:
+                        try:
+                            volume.remove_file(ws_path, recursive=True)
+                        except Exception as ex:
+                            print(f"  warning: failed to remove {ws_path}: {ex}", file=sys.stderr)
+                            continue
+                        for cand in (cache_dir / f"{safe_profile}__{ws_name}.json", cache_dir / f"{ws_name}.json"):
+                            cand.unlink(missing_ok=True)
+                    removed += 1
+            print(f"Total stale Modal workspaces: {removed}")
+            return 0
         target = f"workspaces/{args.workspace}" if args.workspace else "jobs"
+        if args.dry_run:
+            print(f"WOULD REMOVE modal:{target}")
+            return 0
         try:
             volume.remove_file(target, recursive=True)
             print(f"Removed Modal volume path: {target}")
         except Exception as e:
             print(f"Nothing removed ({e})")
         if args.workspace:
-            profile = os.environ.get("MODAL_PROFILE") or "default"
-            safe_profile = re.sub(r"[^A-Za-z0-9._-]", "_", profile)
-            cache_dir = pathlib.Path.home() / ".cache" / "render-farm" / "modal-manifests"
             for cand in (cache_dir / f"{safe_profile}__{args.workspace}.json", cache_dir / f"{args.workspace}.json"):
                 cand.unlink(missing_ok=True)
         return 0

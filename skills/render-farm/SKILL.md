@@ -35,9 +35,10 @@ render-farm doctor --json
     --encode <out.mp4> --crf 10 --no-pull-frames
   ```
   - Pass `--modal-profile <name>` to bill a specific workspace from `~/.modal.toml` (add new profiles with `modal token new --profile <name> --no-activate` + `render-farm modal-deploy --modal-profile <name>`).
-  - Inspect or set hard monthly spend caps with `render-farm modal-budget [--set <USD>] [--modal-profile <name>]` (enforced both client-side via `Environment.billing.summary()` and server-side inside every GPU container; returns exit code `42` when capped).
+  - Workers are auto-clamped to at least 16 frames per GPU (`--min-frames-per-worker 16`, pass `1` for ultra-heavy short bursts) so short jobs don't over-shard on cold boots.
+  - Inspect or set hard monthly spend caps with `render-farm modal-budget [--set <USD>] [--compact] [--modal-profile <name>]` (enforced both client-side via `Environment.billing.summary()` and server-side inside every GPU container; returns exit code `42` when capped).
   - Legacy macOS `.py` scripts calling `METAL` are automatically promoted to NVIDIA `OPTIX` GPU-only via `render_pre` hook.
-  - Clean up Modal workspaces with `render-farm cleanup --modal --workspace <name>`.
+  - Prune stale workspaces with `render-farm cleanup --workspaces --older-than 48h` (SSH worker) or `render-farm cleanup --modal --workspaces --older-than 48h` (Modal Volume).
 - **Fast iteration:** add `--workspace <project-name>` for incremental `rsync`.
 - **Saturate high-RAM remote GPUs on fast frames:** pass `--remote-workers 2` (overlaps GPU raytracing with CPU scene-update/PNG-write; configurable as `"remote_workers"` in `~/.config/render-farm/config.json`).
 - For procedural `.py` scripts, check `if os.environ.get("RENDER_FARM_BUILD_ONLY") == "1": sys.exit(0)` right before the render loop so `render-farm` keeps one persistent Blender process alive (0s per-frame startup).

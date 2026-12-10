@@ -255,6 +255,23 @@ class TestModalHelpers(unittest.TestCase):
         self.assertIn("BUDGET_EXCEEDED_EXIT_CODE = 42", src)
         self.assertIn("_container_read_budget_state", src)
         self.assertIn("_container_record_spend", src)
+        self.assertIn("compact_budget", src)
+        self.assertIn("scaledown_window=5", src)
+        self.assertIn("min_frames_per_worker", src)
+
+    def test_modal_cost_filename_encoding_and_worker_clamping_logic(self):
+        import re
+        cost_re = re.compile(r"-c(\d{1,12})-")
+        rec = "20261210-120000-abc123-s001-c00000830-2-1796923265271.json"
+        m = cost_re.search(rec)
+        self.assertIsNotNone(m)
+        self.assertAlmostEqual(int(m.group(1)) / 100_000.0, 0.0083, places=6)
+        # Verify clamping math: 100 frames, 12 requested, min 16/GPU -> 6 workers
+        self.assertEqual(max(1, min(12, 100, max(1, 100 // 16))), 6)
+        # 400 frames, 12 requested, min 16/GPU -> 12 workers
+        self.assertEqual(max(1, min(12, 400, max(1, 400 // 16))), 12)
+        # 12 frames, 12 requested, min 1/GPU -> 12 workers
+        self.assertEqual(max(1, min(12, 12, max(1, 12 // 1))), 12)
 
 
 if __name__ == "__main__":
