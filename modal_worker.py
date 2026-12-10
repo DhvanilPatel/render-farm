@@ -345,6 +345,7 @@ except SystemExit as exc:
     cpu=4.0,
     memory=16384,
     timeout=1800,
+    scaledown_window=5,
     volumes={VOL_MOUNT: vol},
     retries=1,
 )
@@ -541,6 +542,7 @@ def render_slice(cfg: dict[str, Any]) -> dict[str, Any]:
     cpu=4.0,
     memory=4096,
     timeout=900,
+    scaledown_window=10,
     volumes={VOL_MOUNT: vol},
 )
 def encode_job(
