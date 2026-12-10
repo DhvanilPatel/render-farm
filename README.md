@@ -116,10 +116,14 @@ modal token new
 render-farm modal-deploy
 
 # Optional: add a second Modal workspace/account (e.g. work org) and deploy there too
-modal token new --profile work
+modal token new --profile work --no-activate
 render-farm modal-deploy --modal-profile work
+
+# Optional: enforce a hard monthly USD spend cap (checked client-side + server-side inside every GPU container!)
+render-farm modal-budget --set 50 --modal-profile work
+render-farm modal-budget --modal-profile work
 ```
-Use `--modal-profile <name>` (or `"modal_profile"` in `~/.config/render-farm/config.json`) to pick which Modal workspace is billed. Temporary frames are cleaned off the Modal Volume automatically; prune persistent workspaces with `render-farm cleanup --modal --workspace <name>`.
+Use `--modal-profile <name>` (or `"modal_profile"` in `~/.config/render-farm/config.json`) to pick which Modal workspace is billed. Monthly caps combine Modal's `Environment.billing.summary()` with a real-time per-slice ledger on the Modal Volume so multi-agent swarms stop immediately if the cap is reached (exit code `42`). Temporary frames are cleaned off the Modal Volume automatically; prune persistent workspaces with `render-farm cleanup --modal --workspace <name>`.
 
 ### Maintenance & tests
 ```bash

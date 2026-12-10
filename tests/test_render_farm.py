@@ -252,6 +252,9 @@ class TestModalHelpers(unittest.TestCase):
         compile(src, str(mw_path), "exec")
         self.assertIn("except SystemExit", src)
         self.assertIn("bpy.app.handlers.render_pre.append", src)
+        self.assertIn("BUDGET_EXCEEDED_EXIT_CODE = 42", src)
+        self.assertIn("_container_read_budget_state", src)
+        self.assertIn("_container_record_spend", src)
 
 
 if __name__ == "__main__":

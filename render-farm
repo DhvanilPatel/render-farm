@@ -23,6 +23,7 @@ Commands:
   render-farm ctl          list | status | offload | resume | throttle <sec> | local-share <0..1>
                            | pause-remote | resume-remote | cancel | logs [--job <id|name>] [--json]
   render-farm modal-deploy [--modal-profile <name>]
+  render-farm modal-budget [--set <USD> | --unlimited] [--month YYYY-MM] [--modal-profile <name>] [--json]
   render-farm cleanup      [--older-than 24h] [--dry-run] [--host <alias>] [--modal [--workspace <name>] [--modal-profile <name>]]
 """
 
@@ -124,6 +125,11 @@ def load_user_config() -> dict:
         cfg["modal_profile"] = os.environ["MODAL_PROFILE"]
     if os.environ.get("RENDER_FARM_MODAL_PYTHON"):
         cfg["modal_python"] = os.environ["RENDER_FARM_MODAL_PYTHON"]
+    if os.environ.get("RENDER_FARM_MODAL_BUDGET_USD"):
+        try:
+            cfg["modal_budget_usd"] = float(os.environ["RENDER_FARM_MODAL_BUDGET_USD"])
+        except ValueError:
+            pass
     return cfg
 
 
@@ -2048,6 +2054,7 @@ def cmd_run_modal(
         "gpu": args.gpu,
         "modal_workers": int(args.modal_workers),
         "modal_profile": args.modal_profile,
+        "budget_cap_usd": args.modal_budget,
         "frames": to_render,
         "outdir": str(outdir),
         "scene_path": str(scene_path),
@@ -2120,6 +2127,8 @@ def cmd_run(args: argparse.Namespace) -> int:
             validate_gpu_spec(args.gpu)
             if args.modal_workers < 1 or args.modal_workers > 64:
                 raise ValueError("--modal-workers must be in [1, 64]")
+            if args.modal_budget is not None and (not math.isfinite(args.modal_budget) or args.modal_budget <= 0):
+                raise ValueError("--modal-budget must be > 0")
         if args.lease_timeout <= 0 or not math.isfinite(args.lease_timeout):
             raise ValueError("--lease-timeout must be > 0")
         if args.max_retries < 1:
@@ -2914,6 +2923,40 @@ def cmd_modal_deploy(args: argparse.Namespace) -> int:
     return subprocess.run([modal_cli, "deploy", str(worker_script)], env=env).returncode
 
 
+def cmd_modal_budget(args: argparse.Namespace) -> int:
+    try:
+        if args.modal_profile:
+            validate_safe_name(args.modal_profile, "modal-profile")
+        if args.set_cap is not None and (not math.isfinite(args.set_cap) or args.set_cap <= 0):
+            raise ValueError("--set must be > 0")
+        if args.month and not re.match(r"^\d{4}-\d{2}$", args.month):
+            raise ValueError("--month must be YYYY-MM")
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+
+    user_cfg = load_user_config()
+    modal_py = detect_modal_python(user_cfg)
+    worker_script = get_modal_worker_script()
+    if not modal_py or not worker_script.exists():
+        print("Error: Modal environment or modal_worker.py not found.", file=sys.stderr)
+        return 1
+
+    env = os.environ.copy()
+    if args.modal_profile:
+        env["MODAL_PROFILE"] = args.modal_profile
+    cmd = [modal_py, str(worker_script), "budget"]
+    if args.set_cap is not None:
+        cmd += ["--set", f"{args.set_cap:.2f}"]
+    if args.unlimited:
+        cmd.append("--unlimited")
+    if args.month:
+        cmd += ["--month", args.month]
+    if args.json:
+        cmd.append("--json")
+    return subprocess.run(cmd, env=env).returncode
+
+
 def cmd_cleanup(args: argparse.Namespace) -> int:
     if args.modal:
         try:
@@ -2983,6 +3026,7 @@ def main() -> int:
     def_modal_gpu = str(user_cfg.get("modal_gpu", "L40S"))
     def_modal_workers = int(user_cfg.get("modal_workers", 8))
     def_modal_profile = user_cfg.get("modal_profile", None)
+    def_modal_budget = user_cfg.get("modal_budget_usd", None)
 
     parser = argparse.ArgumentParser(
         prog="render-farm",
@@ -3012,6 +3056,7 @@ def main() -> int:
     p_run.add_argument("--gpu", default=def_modal_gpu, help="Modal GPU type for `--mode modal` (default: L40S; e.g. L40S, A10G, L4, T4, H100)")
     p_run.add_argument("--modal-workers", type=int, default=def_modal_workers, help="Parallel Modal GPU containers for `--mode modal` (default: 8, max: 64)")
     p_run.add_argument("--modal-profile", default=def_modal_profile, help="Modal profile name from ~/.modal.toml (e.g. personal vs work workspace)")
+    p_run.add_argument("--modal-budget", type=float, default=def_modal_budget, help="Optional tighter monthly USD cap for `--mode modal` (cannot exceed Volume cap)")
     p_run.add_argument("--script-mode", choices=["auto", "cli", "build"], default="auto")
     p_run.add_argument("--args-template", default=None, help="Custom CLI args after `--` for .py scripts, e.g. '--out {out} --start {start} --end {end}'")
     p_run.add_argument("--remote-workers", type=int, default=def_remote_workers, help="Concurrent Blender worker processes on remote host (default: 1, max: 16)")
@@ -3067,6 +3112,13 @@ def main() -> int:
     p_mdep = sub.add_parser("modal-deploy", help="Deploy/update the Modal serverless Blender GPU worker")
     p_mdep.add_argument("--modal-profile", default=def_modal_profile, help="Modal profile name from ~/.modal.toml")
 
+    p_mbud = sub.add_parser("modal-budget", help="Inspect or set the hard monthly USD spend cap on the Modal Volume")
+    p_mbud.add_argument("--set", dest="set_cap", type=float, default=None, help="Set hard monthly USD cap (e.g. 50)")
+    p_mbud.add_argument("--unlimited", action="store_true", help="Remove the monthly USD cap")
+    p_mbud.add_argument("--month", default=None, help="Month to inspect (YYYY-MM, default current UTC month)")
+    p_mbud.add_argument("--modal-profile", default=def_modal_profile, help="Modal profile name from ~/.modal.toml")
+    p_mbud.add_argument("--json", action="store_true")
+
     p_clean = sub.add_parser("cleanup", help="Prune old orphaned job directories on the remote worker or Modal volume")
     p_clean.add_argument("--older-than", default="24h", help="Age threshold, e.g. 30m, 24h, 7d")
     p_clean.add_argument("--dry-run", action="store_true")
@@ -3095,6 +3147,8 @@ def main() -> int:
         return cmd_ctl(args)
     if args.cmd == "modal-deploy":
         return cmd_modal_deploy(args)
+    if args.cmd == "modal-budget":
+        return cmd_modal_budget(args)
     if args.cmd == "cleanup":
         return cmd_cleanup(args)
     return 1

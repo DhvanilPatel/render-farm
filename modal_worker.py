@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import datetime
 import json
 import math
 import os
@@ -34,12 +35,14 @@ import modal
 APP_NAME = "render-farm-blender"
 VOL_NAME = "render-farm-vol"
 VOL_MOUNT = "/rf_vol"
+BUDGET_CAP_VOL_PATH = "budget/monthly_cap_usd.txt"
+BUDGET_EXCEEDED_EXIT_CODE = 42
 
 BLENDER_VERSION = "5.3.0"
 BLENDER_URL = "https://download.blender.org/release/Blender5.3/blender-5.3.0-linux-x64.tar.xz"
 BLENDER_SHA256 = "dacb8264197a3f7fda6001285a5a506fc97ee943881261c2c3bd63c882f22e05"
 
-# Approximate Modal per-second rates (GPU + 4 CPU + 16 GiB RAM) for live cost estimates
+# Approximate Modal per-second rates (GPU + 4 CPU + 16 GiB RAM) for live cost estimates & real-time ledger
 GPU_RATE_PER_SEC: dict[str, float] = {
     "T4": 0.000164 + 0.00009,
     "L4": 0.000222 + 0.00009,
@@ -47,8 +50,81 @@ GPU_RATE_PER_SEC: dict[str, float] = {
     "A10": 0.000306 + 0.00009,
     "L40S": 0.000542 + 0.00009,
     "A100": 0.000583 + 0.00009,
+    "A100-40GB": 0.000583 + 0.00009,
+    "A100-80GB": 0.000694 + 0.00009,
     "H100": 0.001097 + 0.00009,
+    "H200": 0.001261 + 0.00009,
+    "B200": 0.001736 + 0.00009,
 }
+
+
+def _utc_month_key() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m")
+
+
+def _gpu_rate_per_sec(gpu: str) -> float:
+    base = (gpu or "L40S").split(":")[0].upper()
+    return GPU_RATE_PER_SEC.get(base, GPU_RATE_PER_SEC.get(base.split("-")[0], 0.000632))
+
+
+def _container_read_budget_state(month_key: str) -> tuple[float | None, float, int]:
+    """Read monthly cap and real-time ledger spend from mounted Modal Volume inside container."""
+    cap_path = pathlib.Path(f"{VOL_MOUNT}/{BUDGET_CAP_VOL_PATH}")
+    cap_usd: float | None = None
+    if cap_path.exists():
+        try:
+            raw = cap_path.read_text(encoding="utf-8").strip()
+            if raw and raw.lower() != "none":
+                val = float(raw)
+                if math.isfinite(val) and val > 0:
+                    cap_usd = val
+        except Exception:
+            cap_usd = None
+
+    ledger_dir = pathlib.Path(f"{VOL_MOUNT}/budget/{month_key}")
+    spent_usd = 0.0
+    entries = 0
+    if ledger_dir.is_dir():
+        for fp in ledger_dir.iterdir():
+            if not fp.name.endswith(".json"):
+                continue
+            try:
+                rec = json.loads(fp.read_text(encoding="utf-8"))
+                spent_usd += float(rec.get("est_usd", 0.0))
+                entries += 1
+            except Exception:
+                continue
+    return cap_usd, spent_usd, entries
+
+
+def _container_record_spend(
+    month_key: str,
+    job_id: str,
+    slice_idx: int,
+    gpu: str,
+    elapsed_s: float,
+    frames_ok: int,
+) -> float:
+    """Write an atomic per-slice spend record to Modal Volume (lock-free across parallel GPUs)."""
+    # Add 10% buffer over inner elapsed_s to account for container startup/teardown billing
+    est_usd = max(0.0, elapsed_s) * _gpu_rate_per_sec(gpu) * 1.10
+    ledger_dir = pathlib.Path(f"{VOL_MOUNT}/budget/{month_key}")
+    ledger_dir.mkdir(parents=True, exist_ok=True)
+    rec_name = f"{job_id}-s{slice_idx:03d}-{os.getpid()}-{int(time.time() * 1000)}.json"
+    rec_path = ledger_dir / rec_name
+    tmp_path = ledger_dir / f".{rec_name}.tmp"
+    payload = {
+        "job_id": job_id,
+        "slice_idx": slice_idx,
+        "gpu": gpu,
+        "elapsed_s": round(elapsed_s, 3),
+        "est_usd": round(est_usd, 6),
+        "frames_ok": frames_ok,
+        "ts": round(time.time(), 3),
+    }
+    tmp_path.write_text(json.dumps(payload), encoding="utf-8")
+    os.replace(tmp_path, rec_path)
+    return est_usd
 
 DEFAULT_EXCLUDES = {
     ".git",
@@ -170,7 +246,10 @@ if scn.render.engine == "CYCLES":
             scn.cycles.denoiser = "OPENIMAGEDENOISE"
         except Exception:
             pass
-    scn.render.use_persistent_data = not no_persistent
+    if no_persistent:
+        scn.render.use_persistent_data = False
+    elif not is_blend:
+        scn.render.use_persistent_data = True
 
 fmt_map = {"png": "PNG", "jpg": "JPEG", "exr": "OPEN_EXR", "webp": "WEBP"}
 if ext in fmt_map:
@@ -265,7 +344,7 @@ except SystemExit as exc:
     gpu="L40S",
     cpu=4.0,
     memory=16384,
-    timeout=3600,
+    timeout=1800,
     volumes={VOL_MOUNT: vol},
     retries=1,
 )
@@ -274,13 +353,43 @@ def render_slice(cfg: dict[str, Any]) -> dict[str, Any]:
     t0 = time.time()
     vol.reload()
 
+    month_key = _utc_month_key()
+    gpu_spec: str = str(cfg.get("gpu") or "L40S")
+    slice_idx: int = int(cfg.get("slice_idx", 0))
+    frames: list[int] = [int(x) for x in cfg["frames"]]
+    job_id: str = cfg["job_id"]
+
+    # Server-side hard monthly spend circuit breaker (never trust client check alone in multi-agent swarms)
+    vol_cap, vol_spent, _ = _container_read_budget_state(month_key)
+    req_cap = cfg.get("budget_cap_usd")
+    eff_cap = vol_cap
+    if req_cap is not None:
+        try:
+            rc_val = float(req_cap)
+            if math.isfinite(rc_val) and rc_val > 0:
+                eff_cap = min(vol_cap, rc_val) if vol_cap is not None else rc_val
+        except Exception:
+            pass
+    if eff_cap is not None and vol_spent >= eff_cap:
+        return {
+            "ok": False,
+            "budget_exceeded": True,
+            "rc": BUDGET_EXCEEDED_EXIT_CODE,
+            "gpu_name": gpu_spec,
+            "frames_ok": [],
+            "missing": frames,
+            "bytes": 0,
+            "elapsed_s": round(time.time() - t0, 2),
+            "avg_s_per_frame": 0.0,
+            "est_usd": 0.0,
+            "log_tail": [f"BUDGET CAP REACHED ({month_key}): ${vol_spent:.2f} >= ${eff_cap:.2f} — aborted before Blender launch."],
+        }
+
     os.makedirs(f"{VOL_MOUNT}/optix_cache", exist_ok=True)
     scene_path = f"{VOL_MOUNT}/{cfg['vol_scene_rel']}"
     scene_cwd = os.path.dirname(scene_path)
-    frames: list[int] = [int(x) for x in cfg["frames"]]
     pattern: str = cfg["pattern"]
     ext: str = cfg["ext"]
-    job_id: str = cfg["job_id"]
     script_mode: str = cfg["script_mode"]
     is_blend: bool = bool(cfg["is_blend"])
     extra_args: list[str] = cfg.get("extra_args") or []
@@ -313,6 +422,7 @@ def render_slice(cfg: dict[str, Any]) -> dict[str, Any]:
     env["RF_WORKER"] = "modal"
     env["RF_JOB_ID"] = job_id
 
+    ok_frames: list[int] = []
     try:
         if script_mode == "persistent":
             wpath = os.path.join(local_out, "_rf_modal_persistent.py")
@@ -380,7 +490,6 @@ def render_slice(cfg: dict[str, Any]) -> dict[str, Any]:
         rc = proc.returncode
         log_lines = (proc.stdout or "").splitlines()
 
-        ok_frames: list[int] = []
         missing: list[int] = []
         total_bytes = 0
         for f in frames:
@@ -401,8 +510,9 @@ def render_slice(cfg: dict[str, Any]) -> dict[str, Any]:
             total_bytes += os.path.getsize(dst)
             ok_frames.append(f)
 
-        vol.commit()
         elapsed = time.time() - t0
+        est_usd = _container_record_spend(month_key, job_id, slice_idx, gpu_spec, elapsed, len(ok_frames))
+        vol.commit()
         return {
             "ok": (rc == 0 and len(missing) == 0),
             "rc": rc,
@@ -412,8 +522,16 @@ def render_slice(cfg: dict[str, Any]) -> dict[str, Any]:
             "bytes": total_bytes,
             "elapsed_s": round(elapsed, 2),
             "avg_s_per_frame": round(elapsed / max(1, len(ok_frames)), 2),
+            "est_usd": round(est_usd, 5),
             "log_tail": log_lines[-25:],
         }
+    except Exception:
+        try:
+            _container_record_spend(month_key, job_id, slice_idx, gpu_spec, time.time() - t0, len(ok_frames))
+            vol.commit()
+        except Exception:
+            pass
+        raise
     finally:
         shutil.rmtree(local_out, ignore_errors=True)
 
@@ -597,6 +715,78 @@ def _split_frames(frames: list[int], n_workers: int) -> list[list[int]]:
     return [c for c in chunks if c]
 
 
+def _client_read_budget_status(volume: modal.Volume, month_key: str | None = None) -> dict[str, Any]:
+    """Combine Modal Environment.billing.summary() + real-time Volume ledger + Volume monthly cap."""
+    mk = month_key or _utc_month_key()
+    env_name = "default"
+    modal_metered_usd: float | None = None
+    try:
+        m_env = modal.Environment.from_context()
+        env_name = m_env.name or "default"
+        summary = m_env.billing.summary(cycle=mk)
+        modal_metered_usd = float(summary.metered_cost)
+    except Exception:
+        modal_metered_usd = None
+
+    cap_usd: float | None = None
+    try:
+        raw = b"".join(volume.read_file(BUDGET_CAP_VOL_PATH)).decode("utf-8").strip()
+        if raw and raw.lower() != "none":
+            val = float(raw)
+            if math.isfinite(val) and val > 0:
+                cap_usd = val
+    except Exception:
+        cap_usd = None
+
+    ledger_usd = 0.0
+    ledger_slices = 0
+    try:
+        entries = volume.listdir(f"budget/{mk}")
+        json_paths = [e.path.lstrip("/") for e in entries if e.path.endswith(".json")]
+        if json_paths:
+            def _read_rec(p: str) -> float:
+                try:
+                    data = b"".join(volume.read_file(p))
+                    return float(json.loads(data.decode("utf-8")).get("est_usd", 0.0))
+                except Exception:
+                    return 0.0
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                vals = list(pool.map(_read_rec, json_paths))
+            ledger_usd = sum(vals)
+            ledger_slices = len(json_paths)
+    except Exception:
+        pass
+
+    eff_spent = max(ledger_usd, modal_metered_usd or 0.0)
+    remaining = None if cap_usd is None else max(0.0, cap_usd - eff_spent)
+    return {
+        "month": mk,
+        "environment": env_name,
+        "cap_usd": None if cap_usd is None else round(cap_usd, 2),
+        "modal_metered_usd": None if modal_metered_usd is None else round(modal_metered_usd, 4),
+        "ledger_usd": round(ledger_usd, 4),
+        "ledger_slices": ledger_slices,
+        "effective_spent_usd": round(eff_spent, 4),
+        "remaining_usd": None if remaining is None else round(remaining, 4),
+        "exceeded": bool(cap_usd is not None and eff_spent >= cap_usd),
+    }
+
+
+def _client_set_budget_cap(volume: modal.Volume, cap_usd: float | None) -> None:
+    """Persist or clear the monthly USD cap on the Modal Volume."""
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as tf:
+        tf.write("none\n" if cap_usd is None else f"{cap_usd:.2f}\n")
+        tmp_path = tf.name
+    try:
+        with volume.batch_upload(force=True) as batch:
+            batch.put_file(tmp_path, BUDGET_CAP_VOL_PATH)
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+
 def run_modal_job(job: dict[str, Any]) -> int:
     t_start = time.time()
     job_id = job["job_id"]
@@ -619,6 +809,7 @@ def run_modal_job(job: dict[str, Any]) -> int:
     keep_remote = bool(job.get("keep_remote"))
     profile = job.get("modal_profile") or os.environ.get("MODAL_PROFILE") or "default"
     safe_profile = re.sub(r"[^A-Za-z0-9._-]", "_", profile)
+    req_cap_usd = job.get("budget_cap_usd")
 
     try:
         fn_render = modal.Function.from_name(APP_NAME, "render_slice")
@@ -633,6 +824,29 @@ def run_modal_job(job: dict[str, Any]) -> int:
         return 1
 
     volume = modal.Volume.from_name(VOL_NAME, create_if_missing=True)
+
+    # Hard monthly spend guardrail (authoritative Modal Environment billing + real-time Volume ledger)
+    bstat = _client_read_budget_status(volume)
+    eff_cap = bstat["cap_usd"]
+    if req_cap_usd is not None:
+        try:
+            rc_val = float(req_cap_usd)
+            if math.isfinite(rc_val) and rc_val > 0:
+                # Never allow a CLI flag to weaken a lower Volume cap
+                eff_cap = min(eff_cap, rc_val) if eff_cap is not None else rc_val
+        except Exception:
+            pass
+    if eff_cap is not None and bstat["effective_spent_usd"] >= eff_cap:
+        print(
+            f"Error: Modal monthly budget cap reached for profile '{profile}' "
+            f"(env={bstat['environment']}, {bstat['month']}): "
+            f"${bstat['effective_spent_usd']:.2f} / ${eff_cap:.2f} "
+            f"(metered=${bstat['modal_metered_usd'] or 0.0:.2f}, ledger=${bstat['ledger_usd']:.2f}).\n"
+            f"Refusing to dispatch GPUs. Check `render-farm modal-budget --modal-profile {profile}`.",
+            file=sys.stderr,
+        )
+        return BUDGET_EXCEEDED_EXIT_CODE
+
     vol_ws_prefix = f"workspaces/{workspace}"
     vol_scene_rel = f"{vol_ws_prefix}/{scene_path.name if sync_file_only else rel_scene}"
 
@@ -652,10 +866,15 @@ def run_modal_job(job: dict[str, Any]) -> int:
         volume, scene_path, scene_dir, vol_ws_prefix, sync_file_only, excludes, cache_manifest
     )
     prof_str = f" profile={profile}" if profile != "default" else ""
+    bud_str = (
+        f" | budget=${bstat['effective_spent_usd']:.2f}/${eff_cap:.2f}"
+        if eff_cap is not None
+        else ""
+    )
     print(
         f"render-farm modal {job_id}{prof_str} | gpu={gpu} x {min(n_workers, len(frames))} | "
         f"frames={frames[0]}..{frames[-1]} ({len(frames)}f) | "
-        f"uploaded {n_up} file(s) ({b_up / (1024**2):.1f} MB) in {time.time() - t_up:.1f}s",
+        f"uploaded {n_up} file(s) ({b_up / (1024**2):.1f} MB) in {time.time() - t_up:.1f}s{bud_str}",
         flush=True,
     )
 
@@ -663,6 +882,9 @@ def run_modal_job(job: dict[str, Any]) -> int:
     slice_cfgs = [
         {
             "job_id": job_id,
+            "slice_idx": idx,
+            "gpu": gpu,
+            "budget_cap_usd": eff_cap,
             "vol_scene_rel": vol_scene_rel,
             "frames": sl,
             "pattern": pattern,
@@ -677,7 +899,7 @@ def run_modal_job(job: dict[str, Any]) -> int:
             "args_template": job.get("args_template"),
             "enable_autoexec": job.get("enable_autoexec", False),
         }
-        for sl in slices
+        for idx, sl in enumerate(slices)
     ]
 
     configured_render = fn_render.with_options(gpu=gpu, max_containers=len(slices))
@@ -688,6 +910,7 @@ def run_modal_job(job: dict[str, Any]) -> int:
     missing_all: list[int] = []
     total_gpu_sec = 0.0
     gpu_model_seen = gpu
+    budget_hit = False
 
     try:
         for idx, res in enumerate(configured_render.map(slice_cfgs), start=1):
@@ -698,6 +921,8 @@ def run_modal_job(job: dict[str, Any]) -> int:
             el = float(res.get("elapsed_s", 0.0))
             total_gpu_sec += el
             gpu_model_seen = res.get("gpu_name") or gpu_model_seen
+            if res.get("budget_exceeded"):
+                budget_hit = True
             print(
                 f"  slice {idx}/{len(slices)} ({gpu_model_seen}): {len(ok_f)}/{len(ok_f) + len(miss_f)} frames "
                 f"in {el:.1f}s (avg {res.get('avg_s_per_frame', 0):.2f} s/f, rc={res.get('rc')})",
@@ -709,8 +934,14 @@ def run_modal_job(job: dict[str, Any]) -> int:
                     print("   ", ln, file=sys.stderr)
 
         render_wall = time.time() - t_ren
-        rate = GPU_RATE_PER_SEC.get(gpu.split(":")[0].upper(), 0.00063)
-        est_usd = total_gpu_sec * rate
+        est_usd = total_gpu_sec * _gpu_rate_per_sec(gpu) * 1.10
+
+        if budget_hit:
+            print(
+                f"Error: Modal monthly budget cap (${eff_cap:.2f}) hit mid-job; remaining slices aborted.",
+                file=sys.stderr,
+            )
+            return BUDGET_EXCEEDED_EXIT_CODE
 
         if missing_all:
             print(f"Error: {len(missing_all)} frame(s) missing: {missing_all[:20]}", file=sys.stderr)
@@ -774,10 +1005,16 @@ def run_modal_job(job: dict[str, Any]) -> int:
 
     total_wall = time.time() - t_start
     eff_spf = render_wall / max(1, len(ok_all))
+    post_spent = bstat["effective_spent_usd"] + est_usd
+    bud_summary = (
+        f" | month ≈ ${post_spent:.2f}/${eff_cap:.2f} (${max(0.0, eff_cap - post_spent):.2f} left)"
+        if eff_cap is not None
+        else ""
+    )
     print(
         f"\nDone (Modal {gpu_model_seen} x {len(slices)})! {len(ok_all)}/{len(frames)} frames in {total_wall:.1f}s "
         f"(render wall {render_wall:.1f}s = {eff_spf:.2f} s/frame effective | "
-        f"{total_gpu_sec:.0f} GPU-s ≈ ${est_usd:.3f})",
+        f"{total_gpu_sec:.0f} GPU-s ≈ ${est_usd:.3f}{bud_summary})",
         flush=True,
     )
     return 0
@@ -790,11 +1027,44 @@ def main() -> int:
     p_ren.add_argument("--config", required=True, help="Path to job JSON config")
     p_cln = sub.add_parser("cleanup")
     p_cln.add_argument("--workspace", default=None, help="Remove a specific workspace (or all jobs/ if omitted)")
+    p_bud = sub.add_parser("budget")
+    p_bud.add_argument("--set", dest="set_cap", type=float, default=None, help="Set hard monthly USD cap on Modal Volume")
+    p_bud.add_argument("--unlimited", action="store_true", help="Remove the monthly USD cap from Modal Volume")
+    p_bud.add_argument("--month", default=None, help="Month to inspect (YYYY-MM, default current UTC month)")
+    p_bud.add_argument("--json", action="store_true", help="Output JSON")
     args = ap.parse_args()
 
     if args.cmd == "render":
         cfg = json.loads(pathlib.Path(args.config).read_text(encoding="utf-8"))
         return run_modal_job(cfg)
+    if args.cmd == "budget":
+        volume = modal.Volume.from_name(VOL_NAME, create_if_missing=True)
+        if args.set_cap is not None and args.unlimited:
+            print("Error: use either --set <USD> or --unlimited, not both.", file=sys.stderr)
+            return 1
+        if args.set_cap is not None:
+            if not math.isfinite(args.set_cap) or args.set_cap <= 0:
+                print("Error: --set must be > 0", file=sys.stderr)
+                return 1
+            _client_set_budget_cap(volume, args.set_cap)
+        elif args.unlimited:
+            _client_set_budget_cap(volume, None)
+        st = _client_read_budget_status(volume, month_key=args.month)
+        if args.json:
+            print(json.dumps(st, indent=2))
+            return 0
+        prof = os.environ.get("MODAL_PROFILE") or "default"
+        cap_s = f"${st['cap_usd']:.2f}/mo" if st["cap_usd"] is not None else "unlimited"
+        rem_s = f"${st['remaining_usd']:.2f}" if st["remaining_usd"] is not None else "n/a"
+        met_s = f"${st['modal_metered_usd']:.4f}" if st["modal_metered_usd"] is not None else "unavailable"
+        print(f"=== Modal Budget ({prof} / env={st['environment']} / {st['month']}) ===")
+        print(f"Monthly cap:         {cap_s}")
+        print(f"Modal metered cost:  {met_s}")
+        print(f"Real-time ledger:    ${st['ledger_usd']:.4f} ({st['ledger_slices']} slice(s))")
+        print(f"Effective spend:     ${st['effective_spent_usd']:.4f}")
+        print(f"Remaining budget:    {rem_s}")
+        print(f"Status:              {'BLOCKED (cap reached)' if st['exceeded'] else 'OK'}")
+        return BUDGET_EXCEEDED_EXIT_CODE if st["exceeded"] else 0
     if args.cmd == "cleanup":
         volume = modal.Volume.from_name(VOL_NAME, create_if_missing=True)
         target = f"workspaces/{args.workspace}" if args.workspace else "jobs"

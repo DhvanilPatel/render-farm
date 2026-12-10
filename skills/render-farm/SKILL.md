@@ -34,7 +34,8 @@ render-farm doctor --json
   render-farm run <scene.blend|script.py> --out <dir> --mode modal --gpu L40S --modal-workers 8 \
     --encode <out.mp4> --crf 10 --no-pull-frames
   ```
-  - Pass `--modal-profile <name>` to bill a specific workspace from `~/.modal.toml` (add new profiles with `modal token new --profile <name>` + `render-farm modal-deploy --modal-profile <name>`).
+  - Pass `--modal-profile <name>` to bill a specific workspace from `~/.modal.toml` (add new profiles with `modal token new --profile <name> --no-activate` + `render-farm modal-deploy --modal-profile <name>`).
+  - Inspect or set hard monthly spend caps with `render-farm modal-budget [--set <USD>] [--modal-profile <name>]` (enforced both client-side via `Environment.billing.summary()` and server-side inside every GPU container; returns exit code `42` when capped).
   - Legacy macOS `.py` scripts calling `METAL` are automatically promoted to NVIDIA `OPTIX` GPU-only via `render_pre` hook.
   - Clean up Modal workspaces with `render-farm cleanup --modal --workspace <name>`.
 - **Fast iteration:** add `--workspace <project-name>` for incremental `rsync`.
