@@ -5,20 +5,19 @@ runner for offloading Blender, FFmpeg, Python, and general heavy workloads to a 
 
 Security & Architecture:
   - Pure Python 3 stdlib (zero third-party dependencies).
-  - 100% OUTBOUND from this Mac: ZERO TCP listening sockets on this Mac or the remote worker.
+  - No new TCP listeners. Controllers initiate outbound SSH to existing SSH servers.
     * Remote worker talks purely over the outbound SSH stdin/stdout pipe (bounded binary reads).
     * Live control (`render-farm ctl`) uses per-job 0600 Unix domain sockets under
       `~/.cache/render-farm/jobs/`, completely unreachable from any network interface.
     * Works seamlessly even when Tailscale ACLs completely block `worker -> controller`.
   - Safe `rsync` pulls (`-rt --max-size`, no symlinks/FIFOs/devices/remote-perms/gzip-bombs)
     into a 0700 staging directory verified via `os.lstat` before atomic promotion.
-  - Orphan-proof process groups + stdin-EOF watchdogs on remote and local workers so Ctrl-C or
-    SSH disconnects never leave GPU-burning processes behind.
+  - Process groups and stdin-EOF watchdogs stop children on cancellation or disconnection.
 
 Commands:
-  render-farm doctor       [--host <alias>] [--json]
-  render-farm run          <script.py|scene.blend> --out <dir> [options] [-- <extra_args>...]
-                           (--mode split|remote|local|modal; Modal supports --gpu, --modal-workers, --modal-profile)
+  render-farm doctor       [--mode local|remote|split|exec] [--host <alias>] [--json]
+  render-farm run          <script.py|scene.blend> --out <dir> [--mode local|remote|split|modal]
+                           [--host <alias> ...] [--dry-run] [--json] [options] [-- <extra_args>...]
   render-farm exec         [--in src[:dst] ...] [--out <path>] [--shell "<cmd>" | -- <cmd...>]
   render-farm ctl          list | status | offload | resume | throttle <sec> | local-share <0..1>
                            | pause-remote | resume-remote | cancel | logs [--job <id|name>] [--json]
@@ -32,6 +31,7 @@ from __future__ import annotations
 import argparse
 import base64
 import collections
+import contextlib
 import json
 import math
 import os
@@ -54,6 +54,7 @@ JOBS_DIR = CACHE_DIR / "jobs"
 LOGS_DIR = CACHE_DIR / "logs"
 CONFIG_FILE = pathlib.Path.home() / ".config" / "render-farm" / "config.json"
 
+REMOTE_PATH = 'export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"; '
 DEFAULT_BLENDER = "/Applications/Blender.app/Contents/MacOS/Blender"
 PROTO_PREFIX = b"@@RF@@"
 ANSI_RE = re.compile(r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])")
@@ -80,6 +81,8 @@ DEFAULT_EXCLUDES = [
     ".DS_Store",
     ".env",
     ".env.*",
+    "*.blend1",
+    ".modal.toml",
     "*.pem",
     "*.key",
     ".ssh",
@@ -235,7 +238,7 @@ def loads_strict(raw: str | bytes):
 
 
 def validate_safe_name(val: str, label: str) -> str:
-    if not val or not SAFE_NAME_RE.match(val):
+    if not isinstance(val, str) or not SAFE_NAME_RE.fullmatch(val):
         raise ValueError(f"Invalid {label}: {val!r} (allowed: letters, digits, ., _, -; cannot start with '-')")
     return val
 
@@ -264,7 +267,7 @@ def normalize_pattern(pattern: str, ext: str) -> str:
         if m:
             width = len(m.group(1))
             p = p[: m.start()] + f"{{frame:0{width}d}}" + p[m.end() :]
-    if "{frame" not in p:
+    if not re.fullmatch(r"[^{}\r\n#%]*\{frame(?::0?[1-9]\d?d)?\}[^{}\r\n#%]*", p):
         raise ValueError(f"--pattern must include `{{frame:04d}}` or `####`: {pattern!r}")
     sample = p.format(frame=1)
     if "/" in sample or "\\" in sample or sample in (".", "..") or sample.startswith("."):
@@ -376,6 +379,16 @@ def validate_image_magic(raw: bytes, ext: str) -> bool:
 # Hardened SSH & Safe Rsync Helpers (macOS openrsync & GNU rsync compatible)
 # ---------------------------------------------------------------------------
 
+def existing_frame(path: pathlib.Path, ext: str) -> bool:
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            return False
+        with path.open("rb") as fp:
+            return validate_image_magic(fp.read(12), ext)
+    except OSError:
+        return False
+
+
 def ssh_base_args(allow_stdin: bool = False) -> list[str]:
     args = ["ssh", "-T"]
     if not allow_stdin:
@@ -453,20 +466,20 @@ def resolve_remote_blender(host: str, explicit: str | None) -> str:
     r = ssh_run(
         host,
         f"if [ -x {shlex.quote(DEFAULT_BLENDER)} ]; then echo {shlex.quote(DEFAULT_BLENDER)}; "
-        f"else export PATH='/opt/homebrew/bin:/usr/local/bin:/usr/bin:$PATH'; command -v blender || echo blender; fi",
+        f"else {REMOTE_PATH}command -v blender || echo blender; fi",
         timeout=10,
     )
     if r.returncode == 0 and (r.stdout or "").strip():
-        cand = strip_ansi(r.stdout.splitlines()[0]).strip()
+        cand = strip_ansi(r.stdout.splitlines()[-1]).strip()
         if cand:
             return cand
-    return DEFAULT_BLENDER
+    return "blender"
 
 
 def get_blender_version(blender_path: str, ssh_host: str | None = None) -> tuple[bool, str]:
     try:
         if ssh_host:
-            r = ssh_run(ssh_host, f"{shlex.quote(blender_path)} --version", timeout=15)
+            r = ssh_run(ssh_host, REMOTE_PATH + f"{shlex.quote(blender_path)} --version", timeout=15)
             if r.returncode != 0:
                 return False, strip_ansi((r.stdout or "").strip()[:200]) or f"exit {r.returncode}"
             out = r.stdout or ""
@@ -475,10 +488,11 @@ def get_blender_version(blender_path: str, ssh_host: str | None = None) -> tuple
             if r.returncode != 0:
                 return False, strip_ansi((r.stdout or "").strip()[:200]) or f"exit {r.returncode}"
             out = r.stdout or ""
-        first = strip_ansi(out.splitlines()[0]).strip() if out.strip() else ""
-        if first.startswith("Blender "):
-            return True, first
-        return False, first or "unknown"
+        for line in out.splitlines():
+            match = re.match(r"^Blender (\d+\.\d+\.\d+)\b", strip_ansi(line).strip())
+            if match:
+                return True, match.group(0)
+        return False, strip_ansi(out.strip()[:200]) or "unknown"
     except Exception as e:
         return False, strip_ansi(str(e))
 
@@ -525,6 +539,13 @@ def promote_staged_files(
         os.replace(src_fp, local_dest)
         return 1, sz
 
+    # Check every existing destination parent before moving even the first file.
+    for _, rel, _ in files_to_move:
+        parent = local_dest
+        for part in (".", *rel.parts[:-1]):
+            parent = parent / part
+            if parent.is_symlink() or (parent.exists() and not parent.is_dir()):
+                raise RuntimeError(f"Refusing non-directory or symlink in output path: {parent}")
     local_dest.mkdir(parents=True, exist_ok=True)
     for src_fp, rel, _ in files_to_move:
         target = local_dest / rel
@@ -568,7 +589,7 @@ def safe_pull_from_remote(
         ]
         old_umask = os.umask(0o077)
         try:
-            subprocess.check_call(cmd)
+            subprocess.check_call(cmd, stdout=sys.stderr)
         finally:
             os.umask(old_umask)
         return promote_staged_files(staging, local_dest, single_file=single_file, max_total_mb=max_total_mb, max_files=max_files)
@@ -652,7 +673,7 @@ class QueueState:
         remote_paused: bool = False,
         no_pull_frames: bool = False,
     ) -> None:
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.wake_event = threading.Event()
         self.job_id = job_id
         self.job_name = job_name
@@ -680,7 +701,7 @@ class QueueState:
         self.pending: list[int] = []
         for f in self.all_frames:
             p = self.frame_path(f)
-            if not overwrite and not no_pull_frames and p.exists() and p.stat().st_size > 0:
+            if not overwrite and not no_pull_frames and existing_frame(p, ext):
                 self.skipped.add(f)
             else:
                 self.pending.append(f)
@@ -852,7 +873,13 @@ class QueueState:
                 fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
                 with os.fdopen(fd, "wb") as fp:
                     fp.write(raw)
-                os.replace(tmp, dest)
+                with self.lock:
+                    if self.in_flight.get(frame) is not info:
+                        tmp.unlink()
+                        return False, "lease changed while writing frame"
+                    os.replace(tmp, dest)
+                    self._record_done(frame, worker, duration_s)
+                return True, "ok"
             except Exception as e:
                 try:
                     tmp.unlink()
@@ -860,7 +887,10 @@ class QueueState:
                     pass
                 return False, f"write failed: {e}"
 
-        self._record_done(frame, worker, duration_s)
+        with self.lock:
+            if self.in_flight.get(frame) is not info:
+                return False, "lease changed"
+            self._record_done(frame, worker, duration_s)
         return True, "ok"
 
     def accept_local_done(self, frame: int, duration_s: float) -> tuple[bool, str]:
@@ -874,11 +904,14 @@ class QueueState:
                 return False, f"frame {frame} already completed"
 
         dest = self.frame_path(frame)
-        if not dest.exists() or dest.stat().st_size == 0:
-            self.fail_frame(frame, "local", "expected output file missing or empty")
+        if not existing_frame(dest, self.ext):
+            self.fail_frame(frame, "local", "expected output missing or invalid image header")
             return False, f"missing output {dest.name}"
 
-        self._record_done(frame, "local", duration_s)
+        with self.lock:
+            if self.in_flight.get(frame) is not info:
+                return False, "lease changed"
+            self._record_done(frame, "local", duration_s)
         return True, "ok"
 
     def _record_done(self, frame: int, worker: str, duration_s: float) -> None:
@@ -901,8 +934,9 @@ class QueueState:
     def fail_frame(self, frame: int, worker: str, reason: str) -> None:
         with self.lock:
             info = self.in_flight.get(frame)
-            if info and info["worker"] == worker:
-                del self.in_flight[frame]
+            if not info or info["worker"] != worker:
+                return
+            del self.in_flight[frame]
             self._fail_or_requeue_locked(frame, reason)
             self._bump_locked()
 
@@ -1103,6 +1137,10 @@ class UnixCtlServer:
                 self._sock.close()
             except OSError:
                 pass
+        # A cancel request wakes the main thread before the handler can send
+        # its reply. Let the server flush it before the interpreter exits.
+        if self._thread and self._thread is not threading.current_thread():
+            self._thread.join(timeout=6)
         try:
             if self.sock_path.exists() or self.sock_path.is_symlink():
                 self.sock_path.unlink()
@@ -1172,7 +1210,8 @@ if engine_override:
 if scn.render.engine == "CYCLES":
     prefs = bpy.context.preferences.addons["cycles"].preferences
     chosen = None
-    for dev_type in ("METAL", "OPTIX", "CUDA", "HIP", "ONEAPI"):
+    backends = () if cfg.get("device") == "cpu" else ("METAL", "OPTIX", "CUDA", "HIP", "ONEAPI")
+    for dev_type in backends:
         try:
             prefs.compute_device_type = dev_type
             prefs.get_devices()
@@ -1392,6 +1431,22 @@ def coord_rpc(msg):
                 continue
         return {"done": True}
 
+# Rendering can stall even while the transport continues sending heartbeats.
+# Time only active Blender work. Queue waits and deliberate throttles are free.
+work_timeout = cfg.get("frame_timeout")
+work_deadline = None
+
+def watch_render():
+    while not stop_event.wait(.2):
+        deadline = work_deadline
+        if deadline is not None and time.monotonic() > deadline:
+            print(f"[{worker}] Blender exceeded --frame-timeout {work_timeout}s", file=sys.stderr)
+            trigger_shutdown(hard_exit_after=5.0)
+            return
+
+if work_timeout:
+    threading.Thread(target=watch_render, daemon=True).start()
+
 def heartbeat_loop():
     while not stop_event.wait(15.0):
         coord_send_only({"type": "heartbeat"})
@@ -1423,7 +1478,9 @@ def uploader_loop():
                         os.remove(path)
                     except OSError:
                         pass
-                coord_rpc({"type": "frame", "frame": frame, "duration": duration, "b64": b64})
+                result = coord_rpc({"type": "frame", "frame": frame, "duration": duration, "b64": b64})
+                if not result.get("ok"):
+                    raise RuntimeError(result.get("error", "frame rejected"))
         except Exception as e:
             sys.stderr.write(f"[{worker}] upload error: {e}\n")
             sys.stderr.flush()
@@ -1454,6 +1511,7 @@ try:
         bridge_stop = threading.Event()
 
         def bridge_loop():
+            global work_deadline
             while not bridge_stop.is_set() and not stop_event.is_set():
                 try:
                     conn, _ = srv.accept()
@@ -1473,12 +1531,15 @@ try:
                         if not buf:
                             continue
                         req = json.loads(buf.decode("utf-8"))
+                        work_deadline = None
                         if req.get("type") == "frame_path":
                             fpath = req.get("path", "")
                             upload_q.put((int(req["frame"]), float(req["duration"]), fpath))
                             resp = {"ok": True}
                         else:
                             resp = coord_rpc(req)
+                            if work_timeout and resp.get("frames"):
+                                work_deadline = time.monotonic() + work_timeout
                         conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
                 except Exception as e:
                     try:
@@ -1503,13 +1564,15 @@ try:
         env["RF_WORKER"] = worker
         env["RF_JOB_ID"] = job_id
 
-        cmd = [blender, "-b"]
+        cmd = [blender, "-b", "--python-exit-code", "1"]
         if enable_autoexec:
             cmd.append("--enable-autoexec")
         cmd += ["-P", wpath]
         if extra_args:
             cmd += ["--", *extra_args]
 
+        if work_timeout:
+            work_deadline = time.monotonic() + work_timeout
         p = subprocess.Popen(
             cmd, env=env, cwd=scene_cwd if os.path.isdir(scene_cwd) else None,
             stdin=subprocess.DEVNULL, stdout=sys.stderr, stderr=sys.stderr,
@@ -1517,7 +1580,10 @@ try:
         )
         with child_lock:
             active_child["proc"] = p
+        if stop_event.is_set():
+            kill_active_child()
         rc = p.wait()
+        work_deadline = None
         bridge_stop.set()
         srv.close()
         if not stop_event.is_set():
@@ -1553,20 +1619,22 @@ try:
         env["RF_WORKER"] = worker
         env["RF_JOB_ID"] = job_id
 
-        cmd = [blender, "-b"]
+        cmd = [blender, "-b", "--python-exit-code", "1"]
         if enable_autoexec:
             cmd.append("--enable-autoexec")
         if args_template:
-            formatted = args_template.format(
+            formatted = [part.format(
                 out=out_target, start=f0, end=f1, samples=(samples or 0), ext=ext,
                 frames=",".join(str(x) for x in frames),
-            )
-            cmd += ["-P", scene_path, "--", *shlex.split(formatted), *extra_args]
+            ) for part in shlex.split(args_template)]
+            cmd += ["-P", scene_path, "--", *formatted, *extra_args]
         else:
             s_arg = str(56 if samples is None else samples)
             cmd += ["-P", scene_path, "--", out_target, s_arg, str(f0), str(f1), *extra_args]
 
         t0 = time.time()
+        if work_timeout:
+            work_deadline = time.monotonic() + work_timeout
         p = subprocess.Popen(
             cmd, env=env, cwd=scene_cwd if os.path.isdir(scene_cwd) else None,
             stdin=subprocess.DEVNULL, stdout=sys.stderr, stderr=sys.stderr,
@@ -1574,7 +1642,10 @@ try:
         )
         with child_lock:
             active_child["proc"] = p
+        if stop_event.is_set():
+            kill_active_child()
         rc = p.wait()
+        work_deadline = None
         dt_total = time.time() - t0
 
         if stop_event.is_set():
@@ -1645,7 +1716,7 @@ class WorkerManager:
         script_mode: str,
         is_blend: bool,
         remote_dir: str,
-        remote_blender: str,
+        remote_blenders: dict[str, str],
         max_frame_bytes: int,
         remote_workers: int = 1,
     ) -> None:
@@ -1657,41 +1728,45 @@ class WorkerManager:
         self.script_mode = script_mode
         self.is_blend = is_blend
         self.remote_dir = remote_dir
-        self.remote_blender = remote_blender
+        self.remote_blenders = remote_blenders
         self.max_frame_bytes = max_frame_bytes
         self.max_line_bytes = (max_frame_bytes * 4 // 3) + 65536
         self.remote_workers = max(1, remote_workers)
 
-        self._lock = threading.Lock()
-        self._sync_lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._sync_locks = {host: threading.Lock() for host in args.hosts}
+        self._stop = threading.Event()
+        slots = [host for _ in range(self.remote_workers) for host in args.hosts][:len(state.pending)]
+        self.worker_hosts = {("remote" if len(slots) == 1 else f"remote-{i}"): host
+                             for i, host in enumerate(slots, 1)}
+        self.exhausted = set()
         self.started: set[str] = set()
         self.procs: dict[str, subprocess.Popen] = {}
         self.threads: list[threading.Thread] = []
-        self.remote_synced = False
-        self.remote_created = False
+        self.remote_synced: set[str] = set()
+        self.remote_created: set[str] = set()
 
     def remote_worker_names(self) -> list[str]:
-        if self.remote_workers <= 1:
-            return ["remote"]
-        return [f"remote-{i}" for i in range(1, self.remote_workers + 1)]
+        return list(self.worker_hosts)
 
     def log_path(self, worker: str) -> pathlib.Path:
         ensure_secure_dir(LOGS_DIR)
         return LOGS_DIR / f"{self.state.job_id}-{worker}.log"
 
-    def _sync_to_remote(self, check_exists_first: bool = False) -> None:
-        with self._sync_lock:
-            host = self.args.host
-            if self.remote_synced and not check_exists_first:
+    def _sync_to_remote(self, host: str, check_exists_first: bool = False) -> None:
+        with self._sync_locks[host]:
+            if self._stop.is_set():
                 return
-            if check_exists_first and self.remote_synced:
+            if host in self.remote_synced and not check_exists_first:
+                return
+            if check_exists_first and host in self.remote_synced:
                 r = ssh_run(host, f"test -d ~/{shlex.quote(self.remote_dir)}", timeout=10)
                 if r.returncode == 0:
                     return
             r = ssh_run(host, f"mkdir -p -- ~/{shlex.quote(self.remote_dir)}", timeout=15)
             if r.returncode != 0:
                 raise RuntimeError(f"SSH mkdir on {host} failed: {strip_ansi(r.stdout or '')}")
-            self.remote_created = True
+            self.remote_created.add(host)
 
             excludes = list(DEFAULT_EXCLUDES) + (self.args.exclude or [])
             try:
@@ -1702,20 +1777,22 @@ class WorkerManager:
 
             cmd = ["rsync", "-az", "--timeout=60", "-e", rsync_rsh_str()]
             if self.args.sync_file_only:
-                cmd += ["--", str(self.scene_path), f"{host}:{self.remote_dir}/{self.scene_path.name}"]
+                cmd += ["--", str(self.scene_path), f"{host}:{self.remote_dir}/"]
             else:
                 cmd.append("--delete")
                 for ex in excludes:
                     cmd += ["--exclude", ex]
                 cmd += ["--", f"{str(self.scene_dir).rstrip('/')}/", f"{host}:{self.remote_dir}/"]
 
-            subprocess.check_call(cmd)
-            self.remote_synced = True
+            subprocess.check_call(cmd, stdout=sys.stderr)
+            self.remote_synced.add(host)
 
-    def ensure_worker(self, worker: str) -> tuple[bool, str]:
+    def ensure_worker(self, worker: str, preflighted: bool = False) -> tuple[bool, str]:
         targets = self.remote_worker_names() if worker == "remote" else [worker]
         to_spawn: list[str] = []
         with self._lock:
+            if all(w in self.exhausted for w in targets):
+                return False, "Worker unavailable. Restart this job to retry."
             for w in targets:
                 if w not in self.started:
                     to_spawn.append(w)
@@ -1725,11 +1802,17 @@ class WorkerManager:
             has_local_already = any(is_local_worker(w) for w in self.started)
             has_remote_already = any(is_remote_worker(w) for w in self.started)
             adding_other_side = (is_local_worker(worker) and has_remote_already) or (is_remote_worker(worker) and has_local_already)
-            if adding_other_side and not self.args.allow_version_mismatch:
+            if is_local_worker(worker) and self.state.no_pull_frames:
+                return False, "Cannot add local frames to a remote-only encode"
+            if is_remote_worker(worker) and not self.remote_blenders:
+                for host in set(self.worker_hosts.values()):
+                    self.remote_blenders[host] = resolve_remote_blender(host, self.args.remote_blender)
+            if adding_other_side and not preflighted and not self.args.allow_version_mismatch:
                 ok_l, v_l = get_blender_version(self.args.blender)
-                ok_c, v_c = get_blender_version(self.remote_blender, ssh_host=self.args.host)
-                if not ok_l or not ok_c or v_l != v_c:
-                    return False, f"Blender version mismatch (local={v_l!r}, {self.args.host}={v_c!r}); pass --allow-version-mismatch to override"
+                for host, blender in self.remote_blenders.items():
+                    ok_c, v_c = get_blender_version(blender, ssh_host=host)
+                    if not ok_l or not ok_c or v_l != v_c:
+                        return False, f"Blender version mismatch (local={v_l!r}, {host}={v_c!r})"
 
             for w in to_spawn:
                 self.started.add(w)
@@ -1748,11 +1831,12 @@ class WorkerManager:
         if is_remote_worker(worker):
             r_scene = f"~/{self.remote_dir}/{self.scene_path.name if self.args.sync_file_only else self.rel_scene}"
             r_cwd = os.path.dirname(r_scene)
-            r_keep = f"~/{self.remote_dir}/_rf_frames" if self.args.encode else None
+            keep = self.args.encode and self.args.mode == "remote" and len(self.args.hosts) == 1
+            r_keep = f"~/{self.remote_dir}/_rf_frames" if keep else None
             return {
                 "worker": worker,
                 "job_id": self.state.job_id,
-                "blender": self.remote_blender,
+                "blender": self.remote_blenders[self.worker_hosts[worker]],
                 "scene_path": r_scene,
                 "scene_cwd": r_cwd,
                 "is_blend": self.is_blend,
@@ -1766,6 +1850,8 @@ class WorkerManager:
                 "no_persistent": self.args.no_persistent_data,
                 "no_denoise": self.args.no_denoise,
                 "engine": self.args.engine,
+                "device": self.args.device,
+                "frame_timeout": self.args.frame_timeout,
                 "no_pull_frames": self.state.no_pull_frames,
                 "remote_keep_dir": r_keep,
                 "persistent_code": BLENDER_PERSISTENT_WORKER_PY if self.script_mode == "persistent" else None,
@@ -1787,6 +1873,8 @@ class WorkerManager:
             "no_persistent": self.args.no_persistent_data,
             "no_denoise": self.args.no_denoise,
             "engine": self.args.engine,
+            "device": self.args.device,
+            "frame_timeout": self.args.frame_timeout,
             "local_outdir": str(self.state.outdir),
             "persistent_code": BLENDER_PERSISTENT_WORKER_PY if self.script_mode == "persistent" else None,
         }
@@ -1887,43 +1975,54 @@ class WorkerManager:
         return rc
 
     def _supervise_remote(self, worker: str = "remote") -> None:
-        backoff = 3.0
-        attempt = 0
-        logf = open(self.log_path(worker), "ab")
-        try:
+        host = self.worker_hosts[worker]
+        failures = 0
+        with open(self.log_path(worker), "ab") as logf:
             while not self.state.is_finished():
+                self.state.set_worker_status(worker, "syncing")
+                before = self.state.status_dict()["workers"][worker]["frames_done"]
                 try:
-                    self.state.set_worker_status(worker, "syncing")
-                    self._sync_to_remote(check_exists_first=(attempt > 0))
-                except Exception as e:
+                    self._sync_to_remote(host, check_exists_first=failures > 0)
                     if self.state.is_finished():
                         break
-                    self.state.on_worker_exit(worker, unexpected=True, reconnecting=True)
-                    logf.write(f"[sync error] {e}\n".encode("utf-8"))
-                    logf.flush()
-                    if self.state.wake_event.wait(backoff):
-                        self.state.wake_event.clear()
-                    backoff = min(backoff * 2.0, 30.0)
-                    continue
-
-                attempt += 1
-                backoff = 3.0
-                cfg = self._build_worker_cfg(worker)
-                cmd = [*ssh_base_args(allow_stdin=True), "--", self.args.host, f"python3 -u -c {shlex.quote(OUTER_WORKER_STDIO)}"]
-                p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=logf)
-                with self._lock:
-                    self.procs[worker] = p
-                rc = self._drive_stdio(worker, p, cfg)
+                    cfg = self._build_worker_cfg(worker)
+                    cmd = [*ssh_base_args(allow_stdin=True), "--", host,
+                           REMOTE_PATH + f"python3 -u -c {shlex.quote(OUTER_WORKER_STDIO)}"]
+                    p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=logf)
+                    with self._lock:
+                        self.procs[worker] = p
+                    rc = self._drive_stdio(worker, p, cfg)
+                    reason = f"worker exited {rc}"
+                except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+                    reason = str(e)
                 if self.state.is_finished():
-                    self.state.on_worker_exit(worker, unexpected=False)
                     break
-                self.state.on_worker_exit(worker, unexpected=True, reconnecting=True)
-                logf.write(f"[{worker} disconnected rc={rc}, reconnecting in {backoff:.0f}s]\n".encode("utf-8"))
+                after = self.state.status_dict()["workers"][worker]["frames_done"]
+                failures = 1 if after > before else failures + 1
+                retry = failures < self.args.max_retries
+                self.state.on_worker_exit(worker, unexpected=True, reconnecting=retry)
+                delay = min(3 * 2 ** min(failures - 1, 4), 30)
+                action = f"retrying in {delay}s" if retry else "retry limit reached"
+                msg = f"[{worker} on {host}] {reason}, {action}"
+                print(msg, file=sys.stderr, flush=True)
+                logf.write((msg + "\n").encode())
                 logf.flush()
-                time.sleep(backoff)
-                backoff = min(backoff * 2.0, 30.0)
-        finally:
-            logf.close()
+                if not retry:
+                    with self._lock:
+                        self.exhausted.add(worker)
+                    return
+                if self._stop.wait(delay):
+                    break
+            self.state.on_worker_exit(worker, unexpected=False)
+
+    def needs_worker(self) -> bool:
+        with self._lock:
+            remote_available = any(w in self.started and w not in self.exhausted
+                                   for w in self.worker_hosts)
+            local_available = "local" in self.started and "local" not in self.exhausted
+        controls = self.state.status_dict()["controls"]
+        return not ((remote_available and not controls["remote_paused"]) or
+                    (local_available and not controls["local_paused"]))
 
     def _run_local(self) -> None:
         logf = open(self.log_path("local"), "ab")
@@ -1936,11 +2035,17 @@ class WorkerManager:
             with self._lock:
                 self.procs["local"] = p
             rc = self._drive_stdio("local", p, cfg)
-            self.state.on_worker_exit("local", unexpected=(rc != 0 and not self.state.is_finished()))
+            incomplete = not self.state.is_finished()
+            if incomplete:
+                print(f"Local Blender exited {rc}. See {self.log_path('local')}", file=sys.stderr)
+                with self._lock:
+                    self.exhausted.add("local")
+            self.state.on_worker_exit("local", unexpected=incomplete)
         finally:
             logf.close()
 
     def stop_all(self) -> None:
+        self._stop.set()
         self.state.request_cancel("interrupted")
         with self._lock:
             procs = list(self.procs.values())
@@ -1962,6 +2067,7 @@ class WorkerManager:
                     pass
 
     def wait_threads(self) -> None:
+        self._stop.set()
         with self._lock:
             threads = list(self.threads)
         for t in threads:
@@ -1992,6 +2098,80 @@ def detect_script_mode(scene_path: pathlib.Path, requested: str) -> tuple[str, b
     except OSError:
         pass
     return "cli", False
+
+
+# The same encoder runs on the controller and on a single SSH worker. A dense
+# temporary sequence prevents FFmpeg stopping at a gap or reading stale frames.
+ENCODE_PY = r'''
+import json, os, pathlib, subprocess, sys, tempfile
+
+cfg = json.loads(sys.stdin.readline())
+root = pathlib.Path(cfg["root"]).expanduser()
+dest = pathlib.Path(cfg["dest"]).expanduser()
+dest.parent.mkdir(parents=True, exist_ok=True)
+with tempfile.TemporaryDirectory(prefix=".rf-encode-", dir=dest.parent) as td:
+    tmp = pathlib.Path(td)
+    ext = cfg["ext"]
+    for i, frame in enumerate(cfg["frames"]):
+        source = root / cfg["pattern"].format(frame=frame)
+        if source.is_symlink() or not source.is_file():
+            raise SystemExit(f"Invalid frame for encoding: {source}")
+        (tmp / f"{i:08d}.{ext}").symlink_to(source)
+    movie = tmp / "output.mp4"
+    subprocess.run([
+        "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-framerate", str(cfg["fps"]),
+        "-i", f"%08d.{ext}", "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+        "-c:v", "libx264", "-crf", str(cfg["crf"]), "-pix_fmt", "yuv420p",
+        "-movflags", "+faststart", "output.mp4",
+    ], cwd=tmp, check=True)
+    count = subprocess.check_output([
+        "ffprobe", "-v", "error", "-select_streams", "v:0", "-count_packets",
+        "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", str(movie),
+    ], text=True).strip()
+    if count != str(len(cfg["frames"])):
+        raise SystemExit(f"Encoded {count} frames, expected {len(cfg['frames'])}")
+    movie.replace(dest)
+'''
+
+
+def encode_frames(args, frames, pattern, outdir, remote_dir=None, manager=None):
+    dest = pathlib.Path(args.encode).expanduser().resolve()
+    remote_file = f"{remote_dir}/_rf_encoded.mp4"
+    cfg = {
+        "root": f"~/{remote_dir}/_rf_frames" if remote_dir else str(outdir),
+        "dest": f"~/{remote_file}" if remote_dir else str(dest),
+        "frames": frames, "pattern": pattern, "ext": args.ext,
+        "fps": args.fps, "crf": args.crf,
+    }
+    # Keep stdin open until the encoder finishes. The same process-group
+    # watchdog used by exec stops FFmpeg if the controller disconnects.
+    payload = {
+        "work_dir": f"~/{remote_dir}" if remote_dir else str(outdir),
+        "out_dir": f"~/{remote_dir}" if remote_dir else str(outdir),
+        "argv": ["python3" if remote_dir else sys.executable, "-c", ENCODE_PY],
+        "stdin_text": json.dumps(cfg) + "\n",
+    }
+    cmd = [sys.executable, "-u", "-c", REMOTE_EXEC_WRAPPER]
+    if remote_dir:
+        cmd = [*ssh_base_args(allow_stdin=True), "--", args.host,
+               REMOTE_PATH + "python3 -u -c " + shlex.quote(REMOTE_EXEC_WRAPPER)]
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=sys.stderr, text=True) as proc:
+        if manager:
+            with manager._lock:
+                manager.procs["encode"] = proc
+        try:
+            proc.stdin.write(json.dumps(payload) + "\n")
+            proc.stdin.flush()
+            rc = proc.wait()
+        finally:
+            proc.stdin.close()
+    if manager and manager.state.cancel_reason:
+        raise KeyboardInterrupt
+    if rc:
+        raise RuntimeError("Encoding failed. Check FFmpeg, ffprobe and the requested frames.")
+    if remote_dir:
+        safe_pull_from_remote(args.host, remote_file, dest, single_file=True)
+    print(f"Encoded {len(frames)} frames: {dest} ({fmt_bytes(dest.stat().st_size)})")
 
 
 def cmd_run_modal(
@@ -2030,23 +2210,20 @@ def cmd_run_modal(
         to_render = []
         for f in frames:
             fp = outdir / pattern.format(frame=f)
-            if not (fp.exists() and fp.stat().st_size > 0):
+            if not existing_frame(fp, args.ext):
                 to_render.append(f)
 
     encode_dest = pathlib.Path(args.encode).expanduser().resolve() if args.encode else None
+    args.report["skipped"] = len(frames) - len(to_render)
     if not to_render:
+        args.report.update(done=0, completed_total=len(frames))
         print(f"All {len(frames)} frames already exist in {outdir}. Nothing to render (pass --overwrite to redo).")
-        if encode_dest and not encode_dest.exists():
-            ff_pat = str(outdir / re.sub(r"\{frame[^}]*\}", "%04d", pattern))
-            subprocess.check_call([
-                "ffmpeg", "-y", "-loglevel", "error", "-framerate", str(int(args.fps)),
-                "-start_number", str(frames[0]), "-i", ff_pat,
-                "-c:v", "libx264", "-crf", str(int(args.crf)), "-pix_fmt", "yuv420p", str(encode_dest),
-            ])
-            print(f"Encoded video locally: {encode_dest} ({fmt_bytes(encode_dest.stat().st_size)})")
+        if encode_dest:
+            encode_frames(args, frames, pattern, outdir)
         return 0
 
     job_id = time.strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(3)
+    args.report["job_id"] = job_id
     encode_on_modal = bool(encode_dest) and (args.no_pull_frames or len(to_render) == len(frames))
 
     job_cfg = {
@@ -2060,7 +2237,7 @@ def cmd_run_modal(
         "outdir": str(outdir),
         "scene_path": str(scene_path),
         "scene_dir": str(scene_dir),
-        "rel_scene": rel_scene.as_posix(),
+        "rel_scene": scene_path.name if args.sync_file_only else rel_scene.as_posix(),
         "pattern": pattern,
         "ext": args.ext,
         "script_mode": script_mode,
@@ -2092,7 +2269,7 @@ def cmd_run_modal(
         os.chmod(tmp_cfg, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fp:
             json.dump(job_cfg, fp)
-        proc = subprocess.run([modal_py, str(worker_script), "render", "--config", tmp_cfg], env=env)
+        proc = subprocess.run([modal_py, str(worker_script), "render", "--config", tmp_cfg], env=env, stdout=sys.stderr)
         rc = proc.returncode
     except KeyboardInterrupt:
         print("\nInterrupted Modal render.", file=sys.stderr)
@@ -2103,66 +2280,100 @@ def cmd_run_modal(
         except OSError:
             pass
 
+    if rc == 0:
+        args.report.update(done=len(to_render), completed_total=len(frames))
     if rc == 0 and encode_dest and not encode_on_modal:
-        ff_pat = str(outdir / re.sub(r"\{frame[^}]*\}", "%04d", pattern))
-        subprocess.check_call([
-            "ffmpeg", "-y", "-loglevel", "error", "-framerate", str(int(args.fps)),
-            "-start_number", str(frames[0]), "-i", ff_pat,
-            "-c:v", "libx264", "-crf", str(int(args.crf)), "-pix_fmt", "yuv420p", str(encode_dest),
-        ])
-        print(f"Encoded video locally: {encode_dest} ({fmt_bytes(encode_dest.stat().st_size)})")
+        encode_frames(args, frames, pattern, outdir)
     return rc
 
 
 def cmd_run(args: argparse.Namespace) -> int:
-    try:
-        if args.mode in ("split", "remote"):
-            validate_safe_name(args.host, "host")
-        if args.workspace:
-            validate_safe_name(args.workspace, "workspace")
-        if args.job:
-            validate_safe_name(args.job, "job")
+    args.report = {"kind": "plan" if args.dry_run else "run", "mode": args.mode}
+    with contextlib.redirect_stdout(sys.stderr if args.json else sys.stdout):
+        try:
+            rc = run_job(args)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            args.report["error"] = str(exc)
+            print(f"Error: {exc}", file=sys.stderr)
+            rc = 1
+        except KeyboardInterrupt:
+            rc = 130
+    if args.json:
+        if rc:
+            args.report.setdefault("error", "Interrupted" if rc == 130 else "Job failed. See stderr.")
+        print(json.dumps({**args.report, "ok": rc == 0, "exit_code": rc}, allow_nan=False))
+    elif args.dry_run and not rc:
+        print(json.dumps(args.report, indent=2))
+    return rc
+
+
+def run_job(args: argparse.Namespace) -> int:
+    use_remote = args.mode in ("split", "remote")
+    if use_remote or args.mode == "local":
+        for host in args.hosts:
+            validate_safe_name(host, "host")
+        if len(set(args.hosts)) != len(args.hosts):
+            raise ValueError("Duplicate --host. Use --remote-workers for multiple processes per host.")
+        if len(args.hosts) * args.remote_workers > 64:
+            raise ValueError("At most 64 total remote processes are supported")
+    if args.no_pull_frames and (args.mode not in ("remote", "modal") or not args.encode):
+        raise ValueError("--no-pull-frames requires --mode remote|modal and --encode")
+    if args.no_pull_frames and use_remote and len(args.hosts) != 1:
+        raise ValueError("--no-pull-frames needs a single SSH host or Modal")
+    if args.encode and pathlib.Path(args.encode).suffix.lower() != ".mp4":
+        raise ValueError("--encode must end in .mp4")
+    if args.frame_timeout is not None and (not math.isfinite(args.frame_timeout) or args.frame_timeout <= 0):
+        raise ValueError("--frame-timeout must be positive and finite")
+    if args.mode == "modal" and (args.frame_timeout or args.device != "auto"):
+        raise ValueError("--frame-timeout and --device are for local and SSH jobs")
+    if args.fps is not None and args.fps < 1:
+        raise ValueError("--fps must be positive")
+    if not 0 <= args.crf <= 51 or args.max_frame_mb < 1:
+        raise ValueError("--crf must be in [0, 51] and --max-frame-mb must be positive")
+    if args.workspace:
+        validate_safe_name(args.workspace, "workspace")
+    if args.job:
+        validate_safe_name(args.job, "job")
+    if args.mode == "modal":
         if args.modal_profile:
             validate_safe_name(args.modal_profile, "modal-profile")
-        if args.mode == "modal":
-            validate_gpu_spec(args.gpu)
-            if args.modal_workers < 1 or args.modal_workers > 64:
-                raise ValueError("--modal-workers must be in [1, 64]")
-            if args.min_frames_per_worker < 1:
-                raise ValueError("--min-frames-per-worker must be >= 1")
-            if args.modal_budget is not None and (not math.isfinite(args.modal_budget) or args.modal_budget <= 0):
-                raise ValueError("--modal-budget must be > 0")
-        if args.lease_timeout <= 0 or not math.isfinite(args.lease_timeout):
-            raise ValueError("--lease-timeout must be > 0")
-        if args.max_retries < 1:
-            raise ValueError("--max-retries must be >= 1")
-        if args.remote_chunk < 1 or args.local_chunk < 1:
-            raise ValueError("chunk sizes must be >= 1")
-        if args.remote_workers < 1 or args.remote_workers > 16:
-            raise ValueError("--remote-workers must be in [1, 16]")
-        if args.local_delay < 0 or not math.isfinite(args.local_delay):
-            raise ValueError("--local-delay must be >= 0")
-        if not (0.0 <= args.local_share <= 1.0) or not math.isfinite(args.local_share):
-            raise ValueError("--local-share must be in [0, 1]")
-        if args.samples is not None and args.samples < 0:
-            raise ValueError("--samples must be >= 0")
-    except ValueError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        return 1
+        validate_gpu_spec(args.gpu)
+        if args.modal_workers < 1 or args.modal_workers > 64:
+            raise ValueError("--modal-workers must be in [1, 64]")
+        if args.min_frames_per_worker < 1:
+            raise ValueError("--min-frames-per-worker must be >= 1")
+        if args.modal_budget is not None and (not math.isfinite(args.modal_budget) or args.modal_budget <= 0):
+            raise ValueError("--modal-budget must be > 0")
+    if args.lease_timeout <= 0 or not math.isfinite(args.lease_timeout):
+        raise ValueError("--lease-timeout must be > 0")
+    if args.max_retries < 1:
+        raise ValueError("--max-retries must be >= 1")
+    if args.remote_chunk < 1 or args.local_chunk < 1:
+        raise ValueError("chunk sizes must be >= 1")
+    if args.remote_workers < 1 or args.remote_workers > 16:
+        raise ValueError("--remote-workers must be in [1, 16]")
+    if args.local_delay < 0 or not math.isfinite(args.local_delay):
+        raise ValueError("--local-delay must be >= 0")
+    if not (0.0 <= args.local_share <= 1.0) or not math.isfinite(args.local_share):
+        raise ValueError("--local-share must be in [0, 1]")
+    if args.samples is not None and args.samples < 0:
+        raise ValueError("--samples must be >= 0")
 
     scene_path = pathlib.Path(args.scene).expanduser().resolve()
-    if not scene_path.exists():
-        print(f"Error: scene not found: {scene_path}", file=sys.stderr)
-        return 1
+    if not scene_path.is_file() or scene_path.suffix.lower() not in (".py", ".blend"):
+        raise ValueError(f"Expected an existing .blend or .py file: {scene_path}")
 
     outdir = pathlib.Path(args.out).expanduser().resolve()
-    if not (args.mode == "modal" and args.no_pull_frames):
-        outdir.mkdir(parents=True, exist_ok=True)
+    if outdir.exists() and not outdir.is_dir():
+        raise ValueError(f"Output directory is a file: {outdir}")
     scene_dir = pathlib.Path(args.scene_dir).expanduser().resolve() if args.scene_dir else scene_path.parent
 
-    if args.mode in ("split", "remote", "modal") and not args.sync_file_only and not args.allow_broad_sync:
+    if not scene_dir.is_dir():
+        raise ValueError(f"Scene directory not found: {scene_dir}")
+    if not args.sync_file_only and not args.allow_broad_sync:
         if scene_dir in BROAD_SYNC_DIRS:
-            print(f"Note: {scene_dir} is a broad folder; syncing only {scene_path.name} (pass --scene-dir or --allow-broad-sync to sync siblings).")
+            if args.mode != "local":
+                print(f"Note: {scene_dir} is a broad folder. Syncing only {scene_path.name}.")
             args.sync_file_only = True
 
     try:
@@ -2171,12 +2382,50 @@ def cmd_run(args: argparse.Namespace) -> int:
         if args.mode == "local" or args.sync_file_only:
             rel_scene = pathlib.Path(scene_path.name)
         else:
-            print(f"Error: scene {scene_path} must be inside --scene-dir {scene_dir}", file=sys.stderr)
-            return 1
+            raise ValueError(f"Scene {scene_path} must be inside --scene-dir {scene_dir}")
 
     script_mode, is_blend = detect_script_mode(scene_path, args.script_mode)
 
+    if script_mode == "cli" and args.device != "auto":
+        raise ValueError("CLI scripts choose their own device. Use --script-mode build for scene builders.")
+    sync = {
+        "source": str(scene_path if args.sync_file_only else scene_dir),
+        "file_only": args.sync_file_only, "workspace": args.workspace,
+        "mirror_deletes": bool(args.mode != "modal" and args.workspace and not args.sync_file_only),
+        "extra_excludes": args.exclude,
+    }
+    args.report.update(scene=str(scene_path), outdir=str(outdir), script_mode=script_mode,
+                       hosts=args.hosts if use_remote else [], sync=sync if args.mode != "local" else None,
+                       paid=args.mode == "modal",
+                       encode=str(pathlib.Path(args.encode).expanduser().resolve()) if args.encode else None,
+                       pull_frames=not args.no_pull_frames, device=args.device, frame_timeout=args.frame_timeout)
+    if args.encode and pathlib.Path(args.encode).expanduser().is_symlink():
+        raise ValueError("Refusing to overwrite an encoded video through a symlink")
+    if args.mode == "modal":
+        args.report.update(gpu=args.gpu, modal_workers=args.modal_workers, modal_profile=args.modal_profile,
+                           modal_budget=args.modal_budget)
+    if use_remote:
+        args.report["workers_per_host"] = args.remote_workers
+    explicit = (args.frame is not None or args.frames is not None or
+                (args.start is not None and args.end is not None))
+    if args.dry_run:
+        # Never execute even a .blend metadata probe, start a worker or create files.
+        known = not is_blend or args.frame is not None or (explicit and args.step is not None)
+        requested = parse_frames_spec(args.start, args.end, args.step if args.step is not None else 1,
+                                      args.frame, args.frames) if known or explicit else None
+        if args.step is not None and args.step < 1:
+            raise ValueError("--step must be >= 1")
+        if any(v is not None and v < 0 for v in (args.start, args.end)):
+            raise ValueError("Frame numbers must be nonnegative")
+        normalize_pattern(args.pattern, args.ext or "png")
+        args.report.update(probed=False, total=len(requested) if known else None,
+                           frame_spec={k: getattr(args, k) for k in ("frame", "frames", "start", "end", "step")},
+                           pattern=args.pattern, inherit_blend_settings=is_blend)
+        return 0
+
     blend_meta = probe_blend(args.blender, scene_path, scene_dir) if is_blend else None
+    if is_blend and not blend_meta and not explicit:
+        raise ValueError("Could not read .blend settings. Check local Blender or pass --frame, --frames or --start and --end.")
     if blend_meta:
         if args.start is None and args.frame is None and args.frames is None:
             args.start = blend_meta["frame_start"]
@@ -2201,39 +2450,15 @@ def cmd_run(args: argparse.Namespace) -> int:
     if args.fps is None:
         args.fps = 24
 
-    try:
-        frames = parse_frames_spec(args.start, args.end, args.step, args.frame, args.frames)
-        pattern = normalize_pattern(args.pattern, args.ext)
-    except ValueError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        return 1
-
-    if args.no_pull_frames and (args.mode not in ("remote", "modal") or not args.encode):
-        print("Error: --no-pull-frames requires `--mode remote|modal --encode <out.mp4>`", file=sys.stderr)
-        return 1
-
+    frames = parse_frames_spec(args.start, args.end, args.step, args.frame, args.frames)
+    pattern = normalize_pattern(args.pattern, args.ext)
+    args.report.update(total=len(frames), pattern=pattern, first=frames[0], last=frames[-1])
+    if not args.no_pull_frames:
+        outdir.mkdir(parents=True, exist_ok=True)
     if args.mode == "modal":
         return cmd_run_modal(args, scene_path, scene_dir, rel_scene, outdir, frames, pattern, script_mode, is_blend)
 
-    remote_blender = resolve_remote_blender(args.host, args.remote_blender) if args.mode in ("split", "remote") else (args.remote_blender or args.blender)
-    use_remote = args.mode in ("split", "remote")
-    use_local = args.mode in ("split", "local")
-    if args.mode == "split" and len(frames) == 1:
-        use_local = False
-
-    if use_remote and use_local and not args.allow_version_mismatch:
-        ok_l, v_l = get_blender_version(args.blender)
-        ok_c, v_c = get_blender_version(remote_blender, ssh_host=args.host)
-        if not ok_l or not ok_c or v_l != v_c:
-            print(
-                f"WARNING: Blender version mismatch!\n"
-                f"  local:  {v_l}\n"
-                f"  remote ({args.host}): {v_c}\n"
-                f"Use `--mode remote`, match Blender versions, or pass --allow-version-mismatch.",
-                file=sys.stderr,
-            )
-            return 2
-
+    use_local = args.mode == "local" or (args.mode == "split" and len(frames) > 1)
     job_id = time.strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(3)
     job_name = args.job or job_id
     remote_dir = f"render-farm-workspaces/{args.workspace}" if args.workspace else f"render-farm-jobs/{job_id}"
@@ -2258,9 +2483,35 @@ def cmd_run(args: argparse.Namespace) -> int:
         no_pull_frames=args.no_pull_frames,
     )
 
+    args.report.update(job_id=job_id, skipped=len(state.skipped))
     if state.is_finished():
         print(f"All {len(state.all_frames)} frames already exist in {outdir}. Nothing to render (pass --overwrite to redo).")
+        if args.encode:
+            encode_frames(args, frames, pattern, outdir)
+        args.report.update(done=0, failed=0, completed_total=len(frames), workers={})
         return 0
+
+    remote_blenders = {}
+    versions = {}
+    if use_local:
+        ok, version = get_blender_version(args.blender)
+        if not ok:
+            raise ValueError(f"Local Blender unavailable: {version}. Install Blender or set --blender.")
+        versions["controller"] = version
+    if use_remote:
+        if not shutil.which("rsync") or not shutil.which("ssh"):
+            raise ValueError("SSH rendering requires ssh and rsync on the controller.")
+        for host in args.hosts[:len(state.pending)]:
+            remote_blenders[host] = resolve_remote_blender(host, args.remote_blender)
+            ok, version = get_blender_version(remote_blenders[host], ssh_host=host)
+            if not ok:
+                raise ValueError(f"Cannot start Blender on {host}: {version}. Run doctor --mode remote --host {host}.")
+            versions[f"ssh:{host}"] = version
+    if len(set(versions.values())) > 1 and not args.allow_version_mismatch:
+        msg = f"Blender versions differ: {versions}. Match versions or use one machine."
+        args.report["error"] = msg
+        print(msg, file=sys.stderr)
+        return 2
 
     effective_remote_workers = min(args.remote_workers, max(1, len(state.pending)))
     mgr = WorkerManager(
@@ -2272,10 +2523,13 @@ def cmd_run(args: argparse.Namespace) -> int:
         script_mode=script_mode,
         is_blend=is_blend,
         remote_dir=remote_dir,
-        remote_blender=remote_blender,
+        remote_blenders=remote_blenders,
         max_frame_bytes=args.max_frame_mb * 1024 * 1024,
         remote_workers=effective_remote_workers,
     )
+
+    if use_remote:
+        args.report["worker_hosts"] = mgr.worker_hosts
 
     def handle_ctl(req: dict) -> dict:
         cmd = req.get("cmd")
@@ -2323,9 +2577,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     print(f"render-farm job {job_id}" + (f" ({job_name})" if job_name != job_id else ""))
     print(f"  scene:     {scene_path.name} ({script_mode}, pattern={pattern})")
     print(f"  frames:    {frames[0]}..{frames[-1]} ({len(state.pending)} to render, {len(state.skipped)} skipped)")
-    rw_str = f", remote_workers={effective_remote_workers}" if use_remote and effective_remote_workers > 1 else ""
-    print(f"  mode:      {args.mode} (host={args.host}{rw_str}) | transport: 100% outbound SSH stdio (zero TCP ports)")
-    print(f"  live ctl:  `render-farm ctl offload` | `render-farm ctl local-share 0.2` | `render-farm ctl status`")
+    print(f"  mode:      {args.mode}" + (f" (outbound SSH: {mgr.worker_hosts})" if use_remote else ""))
+    print(f"  live ctl:  render-farm ctl status --job {job_id} --json", flush=True)
 
     interrupted = {"flag": False}
 
@@ -2343,7 +2596,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 print(f"Error starting remote worker: {err}", file=sys.stderr)
                 return 1
         if use_local:
-            ok, err = mgr.ensure_worker("local")
+            ok, err = mgr.ensure_worker("local", preflighted=True)
             if not ok:
                 print(f"Error starting local worker: {err}", file=sys.stderr)
                 return 1
@@ -2372,42 +2625,29 @@ def cmd_run(args: argparse.Namespace) -> int:
                 last_seq = seq
                 last_print = now
 
-            if mgr.all_workers_dead() and not state.is_finished():
-                print("Error: all worker threads exited before queue completed. Check `render-farm ctl logs`.", file=sys.stderr)
-                break
+            if (mgr.all_workers_dead() or mgr.needs_worker()) and not state.is_finished():
+                print(f"Error: no available workers. Check {LOGS_DIR}/{job_id}-*.log", file=sys.stderr)
+                mgr.stop_all()
+                mgr.wait_threads()
+                return 1
 
         mgr.wait_threads()
         final = state.status_dict()
+        for key in ("done", "skipped", "failed", "failed_frames", "completed_total", "elapsed_s", "workers"):
+            args.report[key] = final[key]
+        if mgr.remote_created:
+            args.report.update(worker_hosts=mgr.worker_hosts, hosts=sorted(mgr.remote_created), sync=sync)
 
         if interrupted["flag"] or state.cancel_reason:
             print(f"\nInterrupted ({state.cancel_reason or 'signal'}). Completed {final['completed_total']}/{final['total']} frames (rerun to resume).")
             return 130
 
         if args.encode and final["completed_total"] == final["total"]:
-            encode_dest = pathlib.Path(args.encode).expanduser().resolve()
-            if args.mode == "remote" and mgr.remote_created:
-                remote_mp4 = f"{remote_dir}/_rf_encoded.mp4"
-                ff_cmd = (
-                    f"export PATH='/opt/homebrew/bin:$PATH'; "
-                    f"ffmpeg -y -loglevel error -framerate {int(args.fps)} -start_number {frames[0]} "
-                    f"-i ~/{shlex.quote(remote_dir)}/_rf_frames/{shlex.quote(re.sub(r'\{frame[^}]*\}', '%04d', pattern))} "
-                    f"-c:v libx264 -crf {int(args.crf)} -pix_fmt yuv420p ~/{shlex.quote(remote_mp4)}"
-                )
-                print(f"Encoding on {args.host} -> {encode_dest.name} ...", flush=True)
-                r = ssh_run(args.host, ff_cmd, timeout=600)
-                if r.returncode != 0:
-                    print(f"Remote encode failed: {strip_ansi(r.stdout or '')}", file=sys.stderr)
-                    return 1
-                _, sz = safe_pull_from_remote(args.host, remote_mp4, encode_dest, single_file=True)
-                print(f"Pulled encoded video: {encode_dest} ({fmt_bytes(sz)})")
-            else:
-                ff_pat = str(outdir / re.sub(r"\{frame[^}]*\}", "%04d", pattern))
-                subprocess.check_call([
-                    "ffmpeg", "-y", "-loglevel", "error", "-framerate", str(int(args.fps)),
-                    "-start_number", str(frames[0]), "-i", ff_pat,
-                    "-c:v", "libx264", "-crf", str(int(args.crf)), "-pix_fmt", "yuv420p", str(encode_dest),
-                ])
-                print(f"Encoded video locally: {encode_dest} ({fmt_bytes(encode_dest.stat().st_size)})")
+            # Local resumption or live load shifting can leave only a subset
+            # of the requested frames on the remote host.
+            remote_encode = (args.mode == "remote" and len(args.hosts) == 1
+                             and not state.skipped and "local" not in mgr.started)
+            encode_frames(args, frames, pattern, outdir, remote_dir if remote_encode else None, mgr)
 
         print(f"\nDone! {final['completed_total']}/{final['total']} frames in {fmt_duration(final['elapsed_s'])}"
               + (f" ({final['failed']} failed)" if final["failed"] else ""))
@@ -2421,13 +2661,14 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     finally:
         ctl_srv.stop()
-        if mgr.remote_created and not args.keep_remote and not args.workspace:
-            try:
-                ssh_run(args.host, f"rm -rf -- ~/{shlex.quote(remote_dir)}", timeout=15)
-            except Exception:
-                pass
-        elif mgr.remote_created and (args.keep_remote or args.workspace):
-            print(f"Kept remote workspace: {args.host}:~/{remote_dir}")
+        for host in sorted(mgr.remote_created):
+            if args.keep_remote or args.workspace:
+                print(f"Kept remote workspace: {host}:~/{remote_dir}")
+            else:
+                try:
+                    ssh_run(host, f"rm -rf -- ~/{shlex.quote(remote_dir)}", timeout=15)
+                except Exception:
+                    pass
 
 
 # ---------------------------------------------------------------------------
@@ -2491,17 +2732,22 @@ signal.signal(signal.SIGHUP, on_sig)
 
 def watch_eof():
     try:
-        sys.stdin.read()
+        # Avoid holding Python's buffered stdin lock at interpreter shutdown.
+        while os.read(0, 4096):
+            pass
     finally:
         kill_pg()
 
-threading.Thread(target=watch_eof, daemon=True).start()
-
 if shell_cmd is not None:
-    p = subprocess.Popen(["/bin/sh", "-ec", shell_cmd], env=env, stdin=subprocess.DEVNULL, start_new_session=True)
-else:
-    p = subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, start_new_session=True)
+    argv = ["/bin/sh", "-ec", shell_cmd]
+stdin_text = cfg.get("stdin_text")
+p = subprocess.Popen(argv, env=env, stdin=subprocess.PIPE if stdin_text else subprocess.DEVNULL,
+                     start_new_session=True)
 proc_box["p"] = p
+threading.Thread(target=watch_eof, daemon=True).start()
+if stdin_text:
+    with p.stdin:
+        p.stdin.write(stdin_text.encode("utf-8"))
 
 try:
     rc = p.wait(timeout=timeout_s if timeout_s else None)
@@ -2523,6 +2769,9 @@ def cmd_exec(args: argparse.Namespace) -> int:
         print(f"Error: {e}", file=sys.stderr)
         return 1
 
+    if args.timeout is not None and (not math.isfinite(args.timeout) or args.timeout <= 0):
+        print("Error: --timeout must be positive and finite", file=sys.stderr)
+        return 1
     if not args.shell and not args.extra_args:
         print("Error: provide `--shell \"<cmd>\"` or a command after `--`", file=sys.stderr)
         return 1
@@ -2550,6 +2799,8 @@ def cmd_exec(args: argparse.Namespace) -> int:
         else:
             src_s = spec
             dst_rel = pathlib.Path(src_s).expanduser().name
+            if dst_rel in ("", ".", ".."):
+                raise ValueError("Provide a named input or --in path:destination")
         src = pathlib.Path(src_s).expanduser().resolve()
         if not src.exists():
             print(f"Error: input path not found: {src}", file=sys.stderr)
@@ -2592,14 +2843,18 @@ def cmd_exec(args: argparse.Namespace) -> int:
             for ex in DEFAULT_EXCLUDES:
                 cmd += ["--exclude", ex]
             if src.is_dir():
+                validate_safe_relpath(dst_rel, "--in directory (use path:safe_name for spaces)")
                 ssh_run(args.host, f"mkdir -p -- ~/{shlex.quote(remote_dir + '/' + dst_rel)}", timeout=10)
                 cmd += ["--", f"{str(src).rstrip('/')}/", f"{args.host}:{remote_dir}/{dst_rel}/"]
             else:
                 parent_rel = str(pathlib.Path(dst_rel).parent)
                 if parent_rel not in ("", "."):
                     ssh_run(args.host, f"mkdir -p -- ~/{shlex.quote(remote_dir + '/' + parent_rel)}", timeout=10)
-                cmd += ["--", str(src), f"{args.host}:{remote_dir}/{dst_rel}"]
-            subprocess.check_call(cmd)
+                # Preserve the basename via rsync, never interpolate a local filename
+                # (possibly with spaces) into the remote shell's target argument.
+                target = "" if dst_rel == src.name else dst_rel
+                cmd += ["--", str(src), f"{args.host}:{remote_dir}/{target}"]
+            subprocess.check_call(cmd, stdout=sys.stderr)
 
         cfg = {
             "work_dir": f"~/{remote_dir}",
@@ -2614,7 +2869,7 @@ def cmd_exec(args: argparse.Namespace) -> int:
         t0 = time.time()
 
         p = subprocess.Popen(
-            [*ssh_base_args(allow_stdin=True), "--", args.host, f"python3 -u -c {shlex.quote(REMOTE_EXEC_WRAPPER)}"],
+            [*ssh_base_args(allow_stdin=True), "--", args.host, REMOTE_PATH + f"python3 -u -c {shlex.quote(REMOTE_EXEC_WRAPPER)}"],
             stdin=subprocess.PIPE,
         )
         p_holder["p"] = p
@@ -2691,11 +2946,14 @@ def discover_live_jobs() -> list[tuple[pathlib.Path, dict]]:
             if st.get("ok"):
                 live.append((sp, st))
                 continue
-        except (ConnectionRefusedError, FileNotFoundError, OSError):
+        except (ConnectionRefusedError, FileNotFoundError):
             try:
                 sp.unlink()
             except OSError:
                 pass
+        except (OSError, ValueError):
+            # A busy control socket can time out while the job is still alive.
+            continue
     return live
 
 
@@ -2808,95 +3066,81 @@ def cmd_ctl(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 def cmd_doctor(args: argparse.Namespace) -> int:
-    validate_safe_name(args.host, "host")
-    remote_blender = resolve_remote_blender(args.host, args.remote_blender)
-    target_hostname = resolve_ssh_hostname(args.host)
-    ts_cli = get_tailscale_cli()
-    ts_ip = get_tailscale_ip()
-
-    ping_out = "unavailable"
-    if ts_cli:
+    remote = args.mode != "local"
+    issues = []
+    report = {"mode": args.mode, "python": sys.version.split()[0],
+              "ffmpeg_local": bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))}
+    if args.mode != "exec":
+        ok_l, v_l = get_blender_version(args.blender)
+        report.update(blender_local=v_l, blender_path=args.blender)
+        if not ok_l and args.mode in ("local", "split"):
+            issues.append("Install Blender or pass --blender /path/to/blender.")
+    if remote:
+        host = validate_safe_name(args.host, "host")
+        target = resolve_ssh_hostname(host)
+        report.update(host=host, resolved_hostname=target, ssh_ok=False, remote_tools="",
+                      transport="outbound SSH stdio + local Unix control sockets")
+        for tool in ("ssh", "rsync"):
+            if not shutil.which(tool):
+                issues.append(f"Install {tool} on the controller.")
+        if args.tailscale:
+            ts = get_tailscale_cli()
+            report["local_tailscale_ip"] = get_tailscale_ip()
+            try:
+                if not ts:
+                    raise RuntimeError("Tailscale CLI unavailable")
+                report["tailscale_ping"] = strip_ansi(subprocess.check_output(
+                    [ts, "ping", "-c", "1", target], stderr=subprocess.STDOUT, text=True, timeout=8,
+                ).strip())
+            except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+                report["tailscale_ping"] = str(e)
+                issues.append("Check Tailscale connectivity and the SSH alias.")
         try:
-            ping_out = strip_ansi(subprocess.check_output(
-                [ts_cli, "ping", "-c", "1", target_hostname],
-                stderr=subprocess.STDOUT, text=True, timeout=8,
-            ).strip())
-        except Exception as e:
-            ping_out = f"error: {strip_ansi(str(e))}"
-
-    ssh_ok = False
-    ssh_info = ""
-    remote_tools = ""
-    remote_jobs_du = ""
-    r = ssh_run(
-        args.host,
-        "hostname; df -h / | tail -n 1; "
-        "export PATH='/opt/homebrew/bin:$PATH'; "
-        "printf 'tools:'; for t in ffmpeg python3 rsync; do command -v $t >/dev/null && printf ' %s' $t; done; echo; "
-        "du -sh ~/render-farm-jobs ~/render-farm-exec ~/render-farm-workspaces 2>/dev/null || true",
-        timeout=12,
-    )
-    if r.returncode == 0:
-        ssh_ok = True
-        lines = [strip_ansi(x).strip() for x in (r.stdout or "").splitlines() if x.strip()]
-        ssh_info = f"{lines[0]} | {lines[1]}" if len(lines) >= 2 else (lines[0] if lines else "ok")
-        for ln in lines[2:]:
-            if ln.startswith("tools:"):
-                remote_tools = ln[6:].strip()
-            else:
-                remote_jobs_du = (remote_jobs_du + "; " if remote_jobs_du else "") + ln
-    else:
-        ssh_info = f"error: {strip_ansi((r.stdout or '').strip()[:200])}"
-
-    ok_l, v_l = get_blender_version(args.blender)
-    ok_c, v_c = get_blender_version(remote_blender, ssh_host=args.host)
-    ver_match = ok_l and ok_c and (v_l == v_c)
-    live = discover_live_jobs()
-
-    user_cfg = load_user_config()
-    modal_py = detect_modal_python(user_cfg)
-    modal_profiles, modal_active = list_modal_profiles()
-    modal_ready = bool(modal_py and modal_profiles and get_modal_worker_script().exists())
-
-    report = {
-        "host": args.host,
-        "resolved_hostname": target_hostname,
-        "local_tailscale_ip": ts_ip,
-        "tailscale_ping": ping_out,
-        "ssh_ok": ssh_ok,
-        "ssh_info": ssh_info,
-        "remote_tools": remote_tools,
-        "remote_jobs_disk": remote_jobs_du or "0B",
-        "blender_local": v_l,
-        "blender_remote": v_c,
-        "blender_version_match": ver_match,
-        "modal_ready": modal_ready,
-        "modal_profiles": modal_profiles,
-        "modal_active_profile": modal_active,
-        "transport": "100% outbound SSH stdio + local 0600 per-job Unix ctl sockets (zero TCP ports)",
-        "active_jobs": [st["job_id"] for _, st in live],
-    }
+            r = ssh_run(
+                host, REMOTE_PATH + "hostname; df -h / | tail -n 1; "
+                "printf 'tools:'; for t in ffmpeg ffprobe python3 rsync; do "
+                "command -v $t >/dev/null && printf ' %s' $t; done; echo",
+                timeout=15,
+            )
+            lines = [strip_ansi(x).strip() for x in (r.stdout or "").splitlines() if x.strip()]
+            report["ssh_info"] = " | ".join(lines[:2])[:500]
+            report["ssh_ok"] = r.returncode == 0
+            report["remote_tools"] = next((ln[6:].strip() for ln in lines if ln.startswith("tools:")), "")
+        except (OSError, subprocess.SubprocessError) as e:
+            report["ssh_info"] = str(e)
+        if not report["ssh_ok"]:
+            issues.append("Check the SSH alias, verified host key and noninteractive key login.")
+        else:
+            for tool in ("python3", "rsync"):
+                if tool not in report["remote_tools"].split():
+                    issues.append(f"Make {tool} available on the worker's noninteractive PATH.")
+            if args.mode != "exec":
+                path = resolve_remote_blender(host, args.remote_blender)
+                ok_c, v_c = get_blender_version(path, ssh_host=host)
+                match = ok_c and ok_l and v_l == v_c
+                report.update(blender_remote=v_c, remote_blender_path=path, blender_version_match=match)
+                if not ok_c:
+                    issues.append("Install Blender on the worker or set --remote-blender.")
+                elif args.mode == "split" and not match:
+                    issues.append("Match Blender versions on all machines or use --mode remote.")
+    if args.modal:
+        profiles, active = list_modal_profiles()
+        report.update(modal_profiles=profiles, modal_active_profile=active,
+                      modal_ready=bool(detect_modal_python(load_user_config()) and profiles
+                                       and get_modal_worker_script().is_file()))
+        if not report["modal_ready"]:
+            issues.append("Check the optional Modal environment, worker script and profile.")
+    report.update(ok=not issues, issues=issues, active_jobs=[st["job_id"] for _, st in discover_live_jobs()])
     if args.json:
         print(json.dumps(report, indent=2))
-        return 0 if ssh_ok else 1
-
-    print("=== render-farm doctor ===")
-    print(f"Host ({args.host}):         {target_hostname}")
-    print(f"Local Tailscale IP:  {ts_ip}")
-    print(f"Tailscale ping:      {ping_out}")
-    print(f"SSH:                 {'OK' if ssh_ok else 'ERROR'} ({ssh_info})")
-    print(f"Remote tools:        {remote_tools or 'unknown'}")
-    print(f"Remote job storage:  {report['remote_jobs_disk']}")
-    print(f"Blender local:       {v_l}")
-    print(f"Blender remote:      {v_c}")
-    print(f"Version check:       {'MATCH' if ver_match else 'MISMATCH (use --mode remote or match versions)'}")
-    modal_prof_str = ", ".join(
-        f"{p}*" if p == modal_active else p for p in modal_profiles
-    ) if modal_profiles else "none"
-    print(f"Modal cloud GPU:     {'READY' if modal_ready else 'NOT CONFIGURED'} (profiles: {modal_prof_str})")
-    print(f"Security model:      {report['transport']}")
-    print(f"Active jobs:         {', '.join(report['active_jobs']) if report['active_jobs'] else 'none'}")
-    return 0 if ssh_ok else 1
+    else:
+        print(f"render-farm doctor ({args.mode}) — {'OK' if not issues else 'needs attention'}")
+        for key, value in report.items():
+            if key not in ("mode", "ok", "issues"):
+                print(f"  {key}: {value}")
+        for issue in issues:
+            print(f"  Fix: {issue}")
+    return int(bool(issues))
 
 
 def cmd_modal_deploy(args: argparse.Namespace) -> int:
@@ -3034,7 +3278,7 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
         "            pass\n"
         "print(f'Total: {removed}')\n"
     )
-    r = ssh_run(args.host, f"python3 -c {shlex.quote(py)}", timeout=30)
+    r = ssh_run(args.host, REMOTE_PATH + f"python3 -c {shlex.quote(py)}", timeout=30)
     print(strip_ansi(r.stdout or "").strip())
     return r.returncode
 
@@ -3042,6 +3286,16 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 # CLI Entrypoint
 # ---------------------------------------------------------------------------
+
+class FarmParser(argparse.ArgumentParser):
+    def error(self, message):
+        flags = sys.argv[1:]
+        if "--" in flags:
+            flags = flags[:flags.index("--")]
+        if "--json" in flags and flags[0] in ("doctor", "run", "ctl"):
+            print(json.dumps({"ok": False, "exit_code": 2, "error": message}))
+        super().error(message)
+
 
 def main() -> int:
     user_cfg = load_user_config()
@@ -3054,14 +3308,18 @@ def main() -> int:
     def_modal_profile = user_cfg.get("modal_profile", None)
     def_modal_budget = user_cfg.get("modal_budget_usd", None)
 
-    parser = argparse.ArgumentParser(
+    parser = FarmParser(
         prog="render-farm",
         description="Project-agnostic, strictly one-directional (outbound SSH) Blender/FFmpeg/CLI offload runner",
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_doc = sub.add_parser("doctor", help="Verify Tailscale, SSH, Blender versions, and active jobs")
-    p_doc.add_argument("--host", default=def_host)
+    p_doc.add_argument("--mode", choices=["local", "remote", "split", "exec"],
+                       help="Check only prerequisites for the selected workflow")
+    p_doc.add_argument("--host")
+    p_doc.add_argument("--tailscale", action="store_true", help="Also test Tailscale on the SSH route")
+    p_doc.add_argument("--modal", action="store_true", help="Also check local Modal configuration (offline)")
     p_doc.add_argument("--blender", default=def_blender)
     p_doc.add_argument("--remote-blender", default=def_remote_blender)
     p_doc.add_argument("--json", action="store_true")
@@ -3078,7 +3336,10 @@ def main() -> int:
     p_run.add_argument("--engine", default=None, help="Override Blender render engine (e.g. CYCLES, BLENDER_EEVEE_NEXT)")
     p_run.add_argument("--ext", choices=["png", "jpg", "exr", "webp"], default=None, help="Output format (default: inherit from .blend or png)")
     p_run.add_argument("--pattern", default="f_{frame:04d}.{ext}", help="Filename pattern (supports {frame:04d} or ####)")
-    p_run.add_argument("--mode", choices=["split", "remote", "local", "modal"], default="split")
+    p_run.add_argument("--mode", choices=["split", "remote", "local", "modal"],
+                       help="Default: local without a configured host, split with a host")
+    p_run.add_argument("--dry-run", action="store_true", help="Plan only. No Blender, SSH, file writes or cloud calls")
+    p_run.add_argument("--json", action="store_true", help="One final JSON result on stdout, progress on stderr")
     p_run.add_argument("--gpu", default=def_modal_gpu, help="Modal GPU type for `--mode modal` (default: L40S; e.g. L40S, A10G, L4, T4, H100)")
     p_run.add_argument("--modal-workers", type=int, default=def_modal_workers, help="Parallel Modal GPU containers for `--mode modal` (default: 8, max: 64)")
     p_run.add_argument("--min-frames-per-worker", type=int, default=int(user_cfg.get("modal_min_frames_per_worker", 16)), help="Auto-clamp Modal GPUs so each container gets at least N frames (default: 16; pass 1 to disable)")
@@ -3105,9 +3366,11 @@ def main() -> int:
     p_run.add_argument("--fps", type=int, default=None, help="FPS for --encode (default: .blend fps or 24)")
     p_run.add_argument("--crf", type=int, default=18, help="x264 CRF quality for --encode (default: 18)")
     p_run.add_argument("--no-pull-frames", action="store_true", help="With `--mode remote|modal --encode`, keep raw frames remote and pull ONLY the MP4")
-    p_run.add_argument("--host", default=def_host)
+    p_run.add_argument("--host", dest="hosts", action="append", help="SSH alias. Repeat to pool machines")
     p_run.add_argument("--blender", default=def_blender)
     p_run.add_argument("--remote-blender", default=def_remote_blender)
+    p_run.add_argument("--device", choices=["auto", "cpu"], default="auto", help="Cycles device for local/SSH scene builds")
+    p_run.add_argument("--frame-timeout", type=float, help="Stop a stalled Blender worker after N seconds per startup, frame or CLI chunk")
     p_run.add_argument("--lease-timeout", type=float, default=90.0, help="Seconds without heartbeat before reclaiming a frame")
     p_run.add_argument("--max-retries", type=int, default=3, help="Max attempts per frame before marking failed")
     p_run.add_argument("--max-frame-mb", type=int, default=128, help="Max allowed single-frame payload size in MB")
@@ -3139,8 +3402,8 @@ def main() -> int:
     p_mdep = sub.add_parser("modal-deploy", help="Deploy/update the Modal serverless Blender GPU worker")
     p_mdep.add_argument("--modal-profile", default=def_modal_profile, help="Modal profile name from ~/.modal.toml")
 
-    p_mbud = sub.add_parser("modal-budget", help="Inspect or set the hard monthly USD spend cap on the Modal Volume")
-    p_mbud.add_argument("--set", dest="set_cap", type=float, default=None, help="Set hard monthly USD cap (e.g. 50)")
+    p_mbud = sub.add_parser("modal-budget", help="Inspect or set the monthly USD spend cap on the Modal Volume")
+    p_mbud.add_argument("--set", dest="set_cap", type=float, default=None, help="Set monthly USD cap (e.g. 50)")
     p_mbud.add_argument("--unlimited", action="store_true", help="Remove the monthly USD cap")
     p_mbud.add_argument("--compact", action="store_true", help="Compact ledger slice files into _rollup.json on Modal Volume")
     p_mbud.add_argument("--month", default=None, help="Month to inspect (YYYY-MM, default current UTC month)")
@@ -3167,8 +3430,19 @@ def main() -> int:
     args.extra_args = extra_args
 
     if args.cmd == "doctor":
-        return cmd_doctor(args)
+        args.mode = args.mode or ("split" if args.host or user_cfg.get("host") else "local")
+        args.host = args.host or def_host
+        try:
+            return cmd_doctor(args)
+        except (ValueError, OSError, subprocess.SubprocessError) as error:
+            if args.json:
+                print(json.dumps({"ok": False, "issues": [str(error)]}))
+                return 1
+            raise
     if args.cmd == "run":
+        args.mode = args.mode or ("split" if args.hosts or user_cfg.get("host") else "local")
+        args.hosts = args.hosts or [def_host]
+        args.host = args.hosts[0]
         return cmd_run(args)
     if args.cmd == "exec":
         return cmd_exec(args)
@@ -3184,4 +3458,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        raise SystemExit(1)

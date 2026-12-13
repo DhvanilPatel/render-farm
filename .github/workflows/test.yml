@@ -1,0 +1,37 @@
+name: Test
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  cli:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, python: '3.9'}
+          - {os: ubuntu-24.04, python: '3.14'}
+          - {os: macos-latest, python: '3.13'}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install system tools on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends rsync ffmpeg
+      - name: Compile and exercise the CLI
+        run: |
+          python3 -W error -m py_compile render-farm modal_worker.py examples/*.py tests/*.py
+          python3 -m unittest discover -s tests -v
+      - name: Render a real Blender scene on Linux CPU
+        if: runner.os == 'Linux' && matrix.python == '3.14'
+        run: |
+          sudo apt-get install -y --no-install-recommends blender
+          python3 tests/blender_smoke.py

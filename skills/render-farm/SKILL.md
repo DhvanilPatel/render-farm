@@ -1,65 +1,37 @@
 ---
 name: render-farm
-description: Set up or use `render-farm` to offload and dynamically split heavy Blender (.blend or .py), FFmpeg, Python, or CLI compute jobs to a remote macOS/Linux worker over strictly one-directional outbound SSH or to serverless multi-GPU NVIDIA OptiX containers on Modal (`--mode modal`). Use when setting up a second Mac or Linux GPU box as a secure worker, rendering Blender animations/stills locally, remotely, or on Modal GPUs, offloading heavy FFmpeg/shader/audio pipelines, or live-shifting load mid-render ("offload more to worker", "throttle local", "check render status").
+description: Render Blender scenes locally, share animation frames across macOS or Linux SSH workers, manage live render jobs, or offload FFmpeg and CLI tasks. Use for render-farm setup, job planning, troubleshooting, and optional explicitly authorized Modal GPU runs.
 ---
 
-# `render-farm` — Setup & Offload Skill
+# render-farm
 
-## First-Time Setup (Fresh Machine or New Worker)
-If `render-farm` is not installed yet or `render-farm doctor` fails:
-1. Locate this repo (or clone `render-farm`) and read `SETUP.md` in full.
-2. Run `./install.sh --with-skill` and create `~/.config/render-farm/config.json` (`0600`) with `{"host": "<worker-alias>"}`.
-3. Follow `SETUP.md` Steps 2–6: clean Tailscale (no duplicate Homebrew formula; use `exec` wrapper, never a plain symlink), one-way Tailscale policy (`tag:worker`, key expiry disabled, `"ssh": []`), hardened dedicated SSH key placed above `Host *` in `~/.ssh/config`, matching Blender versions, and live verification.
+Use the shell. No MCP server is required. Run `./render-farm` in the checkout or `render-farm` after installation. Keep the requested output and machine scope explicit. Follow the project’s local instructions about compute, costs and active jobs.
 
-## Health Check
-```bash
-render-farm doctor --json
+## First use
+
+1. Read the checkout's AGENTS.md. For SSH setup, read SETUP.md fully, follow steps 1–6 and verify the actual round trip. Let the owner handle sign-in, OS permissions and privileged steps.
+2. Use `render-farm doctor --mode local --json` for one machine. For each authorized worker, use `render-farm doctor --mode split --host ALIAS --json` or substitute `remote` or `exec`. SSH and rsync are sufficient over an existing private route with Python and the workload tools installed. Do not silently change VPNs, sleep settings or authentication.
+3. Before uploading, use `run --dry-run --json` with the intended flags. Check hosts, sync source, workspace mirroring and the paid flag. A plan does not open Blender or connect. Specify `--sync-file-only` for packed or standalone scenes. Scripts are executable code.
+4. Proceed with a trusted, authorized scene and a fresh output folder. For a first local proof in the checkout:
+
+```sh
+./render-farm run examples/orrery.py --mode local --frame 1 --samples 4 --out proof --json
 ```
 
-## Blender Rendering (`.blend` or `.py`)
-- **100% offloaded (keeps laptop cool & responsive):**
-  ```bash
-  render-farm run <scene.blend|script.py> --out <dir> --mode remote
-  ```
-- **Dynamic split across both Macs (requires matching Blender versions):**
-  ```bash
-  render-farm run <scene.blend|script.py> --out <dir> --mode split
-  ```
-- **Travel / slow Wi-Fi (render + FFmpeg-encode remotely, pull only the MP4):**
-  ```bash
-  render-farm run <scene.blend|script.py> --out <dir> --mode remote --encode <out.mp4> --no-pull-frames
-  ```
-- **Serverless multi-GPU burst on Modal (NVIDIA OptiX, pulls only the MP4 + `.json` manifest):**
-  ```bash
-  render-farm run <scene.blend|script.py> --out <dir> --mode modal --gpu L40S --modal-workers 8 \
-    --encode <out.mp4> --crf 10 --no-pull-frames
-  ```
-  - Pass `--modal-profile <name>` to bill a specific workspace from `~/.modal.toml` (add new profiles with `modal token new --profile <name> --no-activate` + `render-farm modal-deploy --modal-profile <name>`).
-  - Workers are auto-clamped to at least 16 frames per GPU (`--min-frames-per-worker 16`, pass `1` for ultra-heavy short bursts) so short jobs don't over-shard on cold boots.
-  - Inspect or set hard monthly spend caps with `render-farm modal-budget [--set <USD>] [--compact] [--modal-profile <name>]` (enforced both client-side via `Environment.billing.summary()` and server-side inside every GPU container; returns exit code `42` when capped).
-  - Legacy macOS `.py` scripts calling `METAL` are automatically promoted to NVIDIA `OPTIX` GPU-only via `render_pre` hook.
-  - Prune stale workspaces with `render-farm cleanup --workspaces --older-than 48h` (SSH worker) or `render-farm cleanup --modal --workspaces --older-than 48h` (Modal Volume).
-- **Fast iteration:** add `--workspace <project-name>` for incremental `rsync`.
-- **Saturate high-RAM remote GPUs on fast frames:** pass `--remote-workers 2` (overlaps GPU raytracing with CPU scene-update/PNG-write; configurable as `"remote_workers"` in `~/.config/render-farm/config.json`).
-- For procedural `.py` scripts, check `if os.environ.get("RENDER_FARM_BUILD_ONLY") == "1": sys.exit(0)` right before the render loop so `render-farm` keeps one persistent Blender process alive (0s per-frame startup).
+## Jobs
 
-## Live Mid-Render Load Control
-Whenever the user says their laptop feels slow or wants to rebalance a running render:
-```bash
-render-farm ctl list --json      # Active jobs across all projects
-render-farm ctl status --json    # Progress, s/frame per worker, ETA
-render-farm ctl offload          # Pause laptop immediately; remote finishes 100%
-render-farm ctl local-share 0.2  # Cap laptop to ~20% of frames; remote takes ~80%
-render-farm ctl throttle 8       # Add an 8s breather between local chunks/frames
-render-farm ctl resume           # Full speed both Macs (lazily spawns local if started --mode remote)
-render-farm ctl logs --worker remote
-render-farm ctl cancel           # Cleanly stops job and kills remote process group
+```sh
+render-farm run shot.blend --mode split --host studio --host tower --out frames --job take1 --json
+render-farm run shot.blend --mode remote --host studio --out frames --encode shot.mp4 --no-pull-frames --json
+render-farm exec --host studio --in input.mov --out results --shell 'ffmpeg -i input.mov "$RF_OUT/proxy.mp4"'
 ```
 
-## Offload FFmpeg, Python, Whisper, or Any CLI Job
-```bash
-render-farm exec --in <input_path> --out <local_out_dir> \
-  --shell '<command writing outputs into "$RF_OUT">'
-```
-- `$RF_OUT` and `$RF_JOB_DIR` are exported inside `--shell`; pass extra `--in` flags as needed (or `--in src:custom_name`).
-- Outputs are pulled back safely without symlinks, FIFOs, devices, or remote executable bits.
+Use the requested mode. Local uses this computer only. Remote uses SSH workers. Split shares frames with the controller and needs matching Blender versions. One still uses one worker. MP4-only SSH runs require one worker host. For procedural Python, choose `--script-mode build` for scripts that construct a scene and leave rendering to the farm. CLI scripts render their own frame ranges. Use `--device cpu` for Cycles on a CPU-only build. Reserve time for shader compilation if using `--frame-timeout`.
+
+Use `ctl list --json` then target the right job ID. Use `ctl status --job ID --json`, `ctl logs --job ID --worker local`, `ctl offload --job ID`, `ctl throttle 5 --job ID`, `ctl local-share 0.2 --job ID` or `ctl resume --job ID`. Offload can upload the scene and start SSH work. Resume can start local Blender. Avoid touching unrelated jobs. Only cancel a job the user intends to stop.
+
+Check exit status, the final JSON object and actual files. For an MP4 use ffprobe to verify frames, dimensions and fps. Repeat the same command to resume missing frames with unchanged inputs. Existing files are checked by header only. Use new output paths for changed scenes. Do not reuse a workspace across concurrent jobs.
+
+## Optional paid backend
+
+Use Modal only when the user explicitly authorizes cloud upload and spending. Confirm profile, budget, GPU and count. Start with `render-farm modal-budget --modal-profile NAME --json` and a dry run. See docs/guide.md. Billing checks can lag. Verify cloud work has stopped separately. Never silently fall back to paid compute.

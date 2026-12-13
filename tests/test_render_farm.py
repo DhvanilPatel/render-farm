@@ -90,6 +90,21 @@ class TestSafeStagingPull(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 rf.promote_staged_files(staging, dest)
 
+    def test_preexisting_destination_link_rejected_before_promotion(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            staged, out, other = root / "stage", root / "out", root / "other"
+            (staged / "nested").mkdir(parents=True)
+            out.mkdir()
+            other.mkdir()
+            (staged / "ok").write_text("ok")
+            (staged / "nested" / "result").write_text("data")
+            (out / "nested").symlink_to(other)
+            with self.assertRaises(RuntimeError):
+                rf.promote_staged_files(staged, out)
+            self.assertFalse((out / "ok").exists())
+            self.assertEqual(list(other.iterdir()), [])
+
     def test_promotes_regular_files_cleanly(self):
         with tempfile.TemporaryDirectory() as td:
             td_p = pathlib.Path(td)
@@ -145,6 +160,18 @@ class TestQueueStateAndCtl(unittest.TestCase):
             ok, _ = st.accept_remote_frame(1, "remote", 0.5, b"\x89PNG\r\n\x1a\nDATA", 1024)
             self.assertTrue(ok)
             self.assertEqual((out / "f_0001.png").read_bytes(), b"\x89PNG\r\n\x1a\nDATA")
+
+    def test_disconnect_reassigns_and_rejects_late_frame(self):
+        with tempfile.TemporaryDirectory() as td:
+            state = self._make_state(pathlib.Path(td), frames=[3])
+            self.assertEqual(state.lease("remote-1")["frames"], [3])
+            state.on_worker_exit("remote-1", unexpected=True, reconnecting=True)
+            self.assertEqual(state.lease("remote-2")["frames"], [3])
+            state.fail_frame(3, "remote-1", "late")
+            frame = bytes.fromhex("89504e470d0a1a0a")
+            self.assertFalse(state.accept_remote_frame(3, "remote-1", .5, frame, 1024)[0])
+            self.assertTrue(state.accept_remote_frame(3, "remote-2", .5, frame, 1024)[0])
+            self.assertEqual(state.status_dict()["completed_total"], 1)
 
     def test_max_retries_moves_to_failed(self):
         with tempfile.TemporaryDirectory() as td:

@@ -1,46 +1,51 @@
 #!/bin/sh
 set -eu
 
-REPO_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-BIN_DIR="${HOME}/.local/bin"
-INSTALL_SKILL=0
-
-for arg in "$@"; do
-  case "$arg" in
-    --with-skill) INSTALL_SKILL=1 ;;
+repo="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+bin="$HOME/.local/bin"
+skill=0
+for option in "$@"; do
+  case "$option" in
+    --with-skill) skill=1 ;;
     -h|--help)
       echo "Usage: ./install.sh [--with-skill]"
-      echo "  Symlinks render-farm into ~/.local/bin/render-farm."
-      echo "  --with-skill  Also symlinks skills/render-farm into ~/.agents/skills/ (and ~/.claude/skills/ if present)."
-      exit 0
-      ;;
-    *)
-      echo "Unknown option: $arg" >&2
-      exit 1
-      ;;
+      echo "Link this checkout into ~/.local/bin and optionally agent skill directories."
+      exit 0 ;;
+    *) echo "Unknown option: $option" >&2; exit 1 ;;
   esac
 done
 
-mkdir -p "$BIN_DIR"
-chmod +x "${REPO_DIR}/render-farm"
-ln -sfn "${REPO_DIR}/render-farm" "${BIN_DIR}/render-farm"
-echo "Installed CLI:   ${BIN_DIR}/render-farm -> ${REPO_DIR}/render-farm"
-
-if [ "$INSTALL_SKILL" -eq 1 ]; then
-  mkdir -p "${HOME}/.agents/skills"
-  ln -sfn "${REPO_DIR}/skills/render-farm" "${HOME}/.agents/skills/render-farm"
-  echo "Installed skill: ${HOME}/.agents/skills/render-farm -> ${REPO_DIR}/skills/render-farm"
-  if [ -d "${HOME}/.claude/skills" ]; then
-    ln -sfn "${REPO_DIR}/skills/render-farm" "${HOME}/.claude/skills/render-farm"
-    echo "Installed skill: ${HOME}/.claude/skills/render-farm -> ${REPO_DIR}/skills/render-farm"
+check_link() {
+  if [ -L "$2" ] && [ "$(readlink "$2")" = "$1" ]; then
+    return
   fi
-fi
+  if [ -e "$2" ] || [ -L "$2" ]; then
+    echo "Keeping existing $2. Move it aside or use ./render-farm directly." >&2
+    exit 1
+  fi
+}
 
-if [ ! -f "${HOME}/.config/render-farm/config.json" ]; then
-  echo "Next: create ~/.config/render-farm/config.json (see SETUP.md) or run \`render-farm doctor --host <alias>\`."
-fi
+make_link() {
+  if [ ! -L "$2" ]; then
+    mkdir -p "$(dirname "$2")"
+    ln -s "$1" "$2"
+  fi
+  echo "$2 -> $1"
+}
 
+# Check every destination before creating any links. Never replace a file or
+# accidentally install inside an existing directory with the same name.
+for fn in check_link make_link; do
+  "$fn" "$repo/render-farm" "$bin/render-farm"
+  if [ "$skill" -eq 1 ]; then
+    "$fn" "$repo/skills/render-farm" "$HOME/.agents/skills/render-farm"
+    if [ -d "$HOME/.claude/skills" ]; then
+      "$fn" "$repo/skills/render-farm" "$HOME/.claude/skills/render-farm"
+    fi
+  fi
+done
 case ":${PATH}:" in
-  *":${BIN_DIR}:"*) ;;
-  *) echo "Note: add ${BIN_DIR} to your PATH to invoke \`render-farm\` directly." ;;
+  *":${bin}:"*) ;;
+  *) echo "Add $bin to PATH to use render-farm outside this checkout." ;;
 esac
+echo "Check Blender with ./render-farm doctor --mode local"

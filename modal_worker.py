@@ -158,6 +158,7 @@ DEFAULT_EXCLUDES = {
     ".venv",
     ".next",
     ".DS_Store",
+    ".modal.toml",
     ".env",
     ".ssh",
     ".aws",
@@ -385,7 +386,7 @@ def render_slice(cfg: dict[str, Any]) -> dict[str, Any]:
     frames: list[int] = [int(x) for x in cfg["frames"]]
     job_id: str = cfg["job_id"]
 
-    # Server-side hard monthly spend circuit breaker (never trust client check alone in multi-agent swarms)
+    # Server-side monthly spend circuit breaker (never trust client check alone in multi-agent swarms)
     vol_cap, vol_spent, _ = _container_read_budget_state(month_key)
     req_cap = cfg.get("budget_cap_usd")
     eff_cap = vol_cap
@@ -970,7 +971,7 @@ def run_modal_job(job: dict[str, Any]) -> int:
 
     volume = modal.Volume.from_name(VOL_NAME, create_if_missing=True)
 
-    # Hard monthly spend guardrail (authoritative Modal Environment billing + real-time Volume ledger)
+    # Monthly spend guardrail (authoritative Modal Environment billing + real-time Volume ledger)
     bstat = _client_read_budget_status(volume)
     eff_cap = bstat["cap_usd"]
     if req_cap_usd is not None:
@@ -1093,6 +1094,10 @@ def run_modal_job(job: dict[str, Any]) -> int:
             )
             return BUDGET_EXCEEDED_EXIT_CODE
 
+        if sorted(ok_all) != sorted(frames) and not missing_all:
+            print("Error: Modal returned an incomplete or duplicate frame set", file=sys.stderr)
+            return 1
+
         if missing_all:
             print(f"Error: {len(missing_all)} frame(s) missing: {missing_all[:20]}", file=sys.stderr)
             return 1
@@ -1104,7 +1109,7 @@ def run_modal_job(job: dict[str, Any]) -> int:
             print(f"Encoding {len(ok_all)} frames on Modal -> {encode_dest.name} (crf={crf}, kind={kind})...", flush=True)
             enc = fn_encode.remote(job_id, pattern, sorted(ok_all), fps=fps, crf=crf, kind=kind)
             sz = _download_volume_file(volume, enc["vol_mp4_path"], encode_dest)
-            # Write matching manifest JSON for kit/fast_comp.py
+            # Write a manifest for downstream compositors
             s_frames = sorted(ok_all)
             contiguous = s_frames == list(range(s_frames[0], s_frames[0] + len(s_frames)))
             manifest = {
@@ -1181,7 +1186,7 @@ def main() -> int:
     p_cln.add_argument("--older-than-sec", type=float, default=48 * 3600.0, help="Age threshold in seconds for --workspaces")
     p_cln.add_argument("--dry-run", action="store_true", help="Show what would be removed without deleting")
     p_bud = sub.add_parser("budget")
-    p_bud.add_argument("--set", dest="set_cap", type=float, default=None, help="Set hard monthly USD cap on Modal Volume")
+    p_bud.add_argument("--set", dest="set_cap", type=float, default=None, help="Set monthly USD cap on Modal Volume")
     p_bud.add_argument("--unlimited", action="store_true", help="Remove the monthly USD cap from Modal Volume")
     p_bud.add_argument("--compact", action="store_true", help="Compact ledger slice files into _rollup.json on Modal Volume")
     p_bud.add_argument("--month", default=None, help="Month to inspect (YYYY-MM, default current UTC month)")
