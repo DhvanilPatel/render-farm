@@ -40,7 +40,7 @@ Works through the terminal in Codex, Claude Code, Antigravity, or your own scrip
 
 ## Put spare machines to work
 
-Each SSH worker needs Python 3, rsync, Blender and an existing SSH login. The controller needs the SSH client and rsync. Match Blender versions when sharing frames. [Set up a worker](SETUP.md) on your LAN, VPN or Tailscale network.
+Each Blender worker needs Python 3, rsync, Blender and an existing SSH login. The controller needs the SSH client and rsync. Match Blender versions when sharing frames. [Set up a worker](SETUP.md) on your LAN, VPN or Tailscale network.
 
 ```sh
 # Inspect a two-worker plan without running Blender or opening a connection.
@@ -69,9 +69,22 @@ Workers request frames as they become available. If a worker disconnects, unfini
 | Share frames across machines | `--mode split --host studio --host tower` |
 | Download only an MP4 over slow Wi-Fi | `--mode remote --host studio --encode film.mp4 --no-pull-frames` |
 | Rent NVIDIA GPUs on Modal | [Optional paid backend](docs/guide.md#optional-modal-gpus) with separate SDK and credentials |
-| Offload FFmpeg, Python or a shell command | [`render-farm exec`](docs/guide.md#general-compute) |
+| Run FFmpeg, HyperFrames, Remotion or another CLI | [`render-farm exec`](#beyond-blender) |
 
 **Know what leaves your machine.** SSH and Modal jobs normally send the scene's parent directory, subject to exclusions. Use `--sync-file-only` for standalone scenes. Scripts can execute code. Use trusted inputs and workers. [Read the security notes](SECURITY.md).
+
+## Beyond Blender
+
+Use [`render-farm exec`](docs/guide.md#general-compute) to transcode video with **FFmpeg**, render a [HyperFrames](https://github.com/heygen-com/hyperframes/blob/main/docs/guides/rendering.mdx) or [Remotion](https://www.remotion.dev/docs/render) project, transcribe audio with **Whisper**, or run a **Python** script. No Blender installation needed.
+
+For example, make a smaller preview of the loop above on your SSH worker.
+
+```sh
+./render-farm exec --host studio --in orrery.mp4 --out ./previews \
+  --shell 'ffmpeg -i orrery.mp4 -vf scale=320:-2 "$RF_OUT/preview.mp4"'
+```
+
+`exec` sends your inputs to one worker, runs the whole command there, and brings files from `$RF_OUT` back to your laptop. Install the tool and its dependencies on the worker first. Automatic frame splitting is specific to Blender.
 
 ## Help test a new setup
 
